@@ -24,6 +24,7 @@ const (
 	sidecarSuffix    = ".json"
 	stagingPrefix    = ".tile-"
 	maxSidecarBytes  = 1024 * 1024
+	temporaryPrefix  = ".sidecar-"
 )
 
 var (

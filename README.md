@@ -164,7 +164,6 @@ The HTTP executable uses the same in-process tile engine as the Go API.
 | `--queue-capacity` | `OVERTURE_QUEUE_CAPACITY` | `32` waiting builds |
 | `--tile-timeout` | `OVERTURE_TILE_TIMEOUT` | `5m` |
 | `--negative-cache-entries` | `OVERTURE_NEGATIVE_CACHE_ENTRIES` | `10000` |
-| `--negative-cache-ttl` | `OVERTURE_NEGATIVE_CACHE_TTL` | `5m` |
 | `--write-timeout` | `OVERTURE_WRITE_TIMEOUT` | `30s` |
 | `-v`, `--verbose` | `OVERTURE_VERBOSE` | `false` |
 
@@ -205,6 +204,8 @@ Requests for the same tile share one build. Running square builds finish caching
 if every client disconnects; catalog changes or validation expiry cancel them.
 Abandoned queued jobs are discarded. A square can be derived from its nearest
 compatible cached ancestor, otherwise it is queried upstream.
+Size rejections are remembered on disk for the current catalog version, so
+an oversized tile is not rebuilt after a restart.
 
 Square queries use standard OpenStreetMap XYZ coordinates: zoom 0–22, X from
 west to east, and Y from north to south. The HTTP endpoint is

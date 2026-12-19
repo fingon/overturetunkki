@@ -41,7 +41,6 @@ type Options struct {
 	QueueCapacity        int64
 	TileTimeout          time.Duration
 	NegativeCacheEntries int64
-	NegativeCacheTTL     time.Duration
 	// ExtensionDirectory bypasses managed downloads when set to an absolute path.
 	ExtensionDirectory string
 	Profile            bool
@@ -70,7 +69,6 @@ func DefaultOptions(cacheDir string) Options {
 		QueueCapacity:        config.DefaultQueueCapacity,
 		TileTimeout:          config.DefaultTileTimeout,
 		NegativeCacheEntries: config.DefaultNegativeCacheEntries,
-		NegativeCacheTTL:     config.DefaultNegativeCacheTTL,
 		ExtensionDirectory:   "",
 		Profile:              false,
 	}
@@ -101,7 +99,6 @@ func (options Options) config() config.Config {
 		QueueCapacity:        options.QueueCapacity,
 		TileTimeout:          options.TileTimeout,
 		NegativeCacheEntries: options.NegativeCacheEntries,
-		NegativeCacheTTL:     options.NegativeCacheTTL,
 		ExtensionDirectory:   options.ExtensionDirectory,
 		Verbose:              options.Profile,
 	}

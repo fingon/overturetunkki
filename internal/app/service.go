@@ -108,7 +108,7 @@ func open(ctx context.Context, cfg config.Config, prepare func(context.Context, 
 		}
 		cfg.ExtensionDirectory = directory
 	}
-	negative, err := cache.NewNegativeCache(negativeCacheEntries, cfg.NegativeCacheTTL)
+	negative, err := cache.NewNegativeCache(cache.NegativeOptions{Root: cfg.CacheDir, MaxEntries: negativeCacheEntries})
 	if err != nil {
 		closeErr := tileCache.Close()
 		if closeErr != nil {

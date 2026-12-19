@@ -363,9 +363,9 @@ func (provider *tileProvider) observeCatalogVersion(catalogVersion string) error
 	previous := provider.lastCatalogVersion
 	provider.lastCatalogVersion = catalogVersion
 	provider.mu.Unlock()
-	if previous != "" && previous != catalogVersion {
-		if err := provider.negative.DeleteCatalogVersion(previous); err != nil {
-			return fmt.Errorf("invalidate negative catalog version %q: %w", previous, err)
+	if previous != catalogVersion {
+		if err := provider.negative.RetainCatalogVersion(catalogVersion); err != nil {
+			return fmt.Errorf("retain negative catalog version %q: %w", catalogVersion, err)
 		}
 	}
 	return nil

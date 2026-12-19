@@ -364,7 +364,6 @@ func (container *serviceContainer) start() {
 		"--env", "OVERTURE_QUEUE_CAPACITY=8",
 		"--env", "OVERTURE_TILE_TIMEOUT=10s",
 		"--env", "OVERTURE_NEGATIVE_CACHE_ENTRIES=8",
-		"--env", "OVERTURE_NEGATIVE_CACHE_TTL=1m",
 		"--env", "OVERTURE_WRITE_TIMEOUT=5s",
 	}
 	if container.cacheDirectory != "" {

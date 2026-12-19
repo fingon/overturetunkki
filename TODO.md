@@ -172,6 +172,9 @@ items below are completed;
 - [x] Keep complete oversized XYZ/H3 files within cache limits without serving
   them; allow internal source reuse, atomic admission of actual sizes, and
   cleanup plus negative caching when retention cannot fit.
+- [x] Persist size rejections on disk per catalog version without TTL; purge
+  other versions on first observation and version change, and drop invalid
+  records at load.
 - [x] Add native macOS amd64/arm64 extensions, full package checks, public API
   fixtures, in-process cancellation/recovery, and unchanged-host-limit tests.
 - [x] Use DuckDB installation during Go/native service open for missing extensions;

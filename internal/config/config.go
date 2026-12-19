@@ -35,7 +35,6 @@ const (
 	DefaultQueueCapacity        int64 = 32
 	DefaultTileTimeout                = 5 * time.Minute
 	DefaultNegativeCacheEntries int64 = 10_000
-	DefaultNegativeCacheTTL           = 5 * time.Minute
 	DefaultWriteTimeout               = 30 * time.Second
 	geometryField                     = "geometry"
 )
@@ -65,7 +64,6 @@ type Config struct {
 	QueueCapacity        int64         `default:"32" env:"OVERTURE_QUEUE_CAPACITY" help:"Maximum waiting tile builds." name:"queue-capacity"`
 	TileTimeout          time.Duration `default:"5m" env:"OVERTURE_TILE_TIMEOUT" help:"Queue and tile query deadline." name:"tile-timeout"`
 	NegativeCacheEntries int64         `default:"10000" env:"OVERTURE_NEGATIVE_CACHE_ENTRIES" help:"Maximum retained size rejections." name:"negative-cache-entries"`
-	NegativeCacheTTL     time.Duration `default:"5m" env:"OVERTURE_NEGATIVE_CACHE_TTL" help:"Size rejection lifetime." name:"negative-cache-ttl"`
 	WriteTimeout         time.Duration `default:"30s" env:"OVERTURE_WRITE_TIMEOUT" help:"Maximum response transmission time." name:"write-timeout"`
 	Verbose              bool          `env:"OVERTURE_VERBOSE" help:"Set the default slog level to debug." short:"v"`
 }
@@ -143,7 +141,6 @@ func (c Config) Validate() error {
 		{name: "catalog-poll-interval", value: c.CatalogPollInterval},
 		{name: "catalog-timeout", value: c.CatalogTimeout},
 		{name: "tile-timeout", value: c.TileTimeout},
-		{name: "negative-cache-ttl", value: c.NegativeCacheTTL},
 		{name: "write-timeout", value: c.WriteTimeout},
 	}
 	for _, duration := range positiveDurations {

@@ -1,9 +1,16 @@
+//nolint:tagliatelle // Persisted negative records use the documented snake_case schema.
 package cache
 
 import (
+	"cmp"
 	"container/list"
 	"errors"
 	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -13,6 +20,8 @@ type RejectionLimit string
 const (
 	RejectionLimitRows  RejectionLimit = "rows"
 	RejectionLimitBytes RejectionLimit = "compressed_bytes"
+
+	negativeDirectory = "negative"
 )
 
 var ErrNegativeCacheClosed = errors.New("negative cache is closed")
@@ -25,9 +34,17 @@ type SizeRejection struct {
 	proof     *struct{}
 }
 
+type NegativeOptions struct {
+	Root       string
+	MaxEntries int
+}
+
+// NegativeCache persists proven size rejections under the cache root. The
+// root must be owned by an open Cache, whose lock guards exclusive access.
+// Entries do not expire; they are scoped by catalog version in their key.
 type NegativeCache struct {
+	directory  string
 	maxEntries int
-	ttl        time.Duration
 
 	mu      sync.Mutex
 	closed  bool
@@ -36,9 +53,17 @@ type NegativeCache struct {
 }
 
 type negativeEntry struct {
+	digest    string
 	rejection SizeRejection
-	expiresAt time.Time
 	element   *list.Element
+}
+
+type negativeRecord struct {
+	Key           Key            `json:"key"`
+	Limit         RejectionLimit `json:"limit"`
+	Actual        int64          `json:"actual"`
+	Threshold     int64          `json:"threshold"`
+	CreatedUnixNS int64          `json:"created_unix_ns"`
 }
 
 func NewSizeRejection(key Key, limit RejectionLimit, actual, threshold int64) (SizeRejection, error) {
@@ -70,14 +95,96 @@ func (rejection SizeRejection) Threshold() int64 {
 	return rejection.threshold
 }
 
-func NewNegativeCache(maxEntries int, ttl time.Duration) (*NegativeCache, error) {
-	if maxEntries <= 0 {
-		return nil, fmt.Errorf("negative cache max entries must be positive, got %d", maxEntries)
+func NewNegativeCache(options NegativeOptions) (*NegativeCache, error) {
+	if options.MaxEntries <= 0 {
+		return nil, fmt.Errorf("negative cache max entries must be positive, got %d", options.MaxEntries)
 	}
-	if ttl <= 0 {
-		return nil, fmt.Errorf("negative cache TTL must be positive, got %s", ttl)
+	if options.Root == "" || !filepath.IsAbs(options.Root) {
+		return nil, fmt.Errorf("negative cache root must be absolute, got %q", options.Root)
 	}
-	return &NegativeCache{maxEntries: maxEntries, ttl: ttl, entries: make(map[string]*negativeEntry), lru: list.New()}, nil
+	cache := &NegativeCache{
+		directory:  filepath.Join(options.Root, negativeDirectory),
+		maxEntries: options.MaxEntries,
+		entries:    make(map[string]*negativeEntry),
+		lru:        list.New(),
+	}
+	if err := os.MkdirAll(cache.directory, 0o750); err != nil {
+		return nil, fmt.Errorf("create negative cache directory: %w", err)
+	}
+	if err := cache.load(); err != nil {
+		return nil, fmt.Errorf("load negative cache: %w", err)
+	}
+	return cache, nil
+}
+
+func (cache *NegativeCache) load() error {
+	var records []negativeRecord
+	err := filepath.WalkDir(cache.directory, func(path string, directory os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return fmt.Errorf("walk negative cache %q: %w", path, walkErr)
+		}
+		if directory.IsDir() {
+			return nil
+		}
+		record, err := readNegativeRecord(path)
+		if err != nil {
+			if removeErr := removeCachePath(path); removeErr != nil {
+				return fmt.Errorf("remove invalid negative record %q: %w; cause: %w", path, removeErr, err)
+			}
+			slog.Warn("removed invalid negative cache record", "path", path, "error", err)
+			return nil
+		}
+		records = append(records, record)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	slices.SortFunc(records, func(left, right negativeRecord) int {
+		return cmp.Compare(left.CreatedUnixNS, right.CreatedUnixNS)
+	})
+	for _, record := range records {
+		rejection, err := NewSizeRejection(record.Key, record.Limit, record.Actual, record.Threshold)
+		if err != nil {
+			return fmt.Errorf("rebuild validated negative record: %w", err)
+		}
+		digest, err := record.Key.digest()
+		if err != nil {
+			return fmt.Errorf("digest validated negative record: %w", err)
+		}
+		cache.insertLocked(digest, rejection)
+	}
+	if err := cache.evictLocked(); err != nil {
+		return err
+	}
+	slog.Debug("negative cache loaded", "directory", cache.directory, "entries", len(cache.entries))
+	return nil
+}
+
+func readNegativeRecord(path string) (negativeRecord, error) {
+	baseName := filepath.Base(path)
+	if !strings.HasSuffix(baseName, sidecarSuffix) || strings.HasPrefix(baseName, temporaryPrefix) {
+		return negativeRecord{}, errors.New("unexpected negative cache file")
+	}
+	var record negativeRecord
+	if err := readJSONBounded(path, &record); err != nil {
+		return negativeRecord{}, err
+	}
+	digest, err := record.Key.digest()
+	if err != nil {
+		return negativeRecord{}, err
+	}
+	if digest+sidecarSuffix != baseName || filepath.Base(filepath.Dir(path)) != digest[:2] {
+		return negativeRecord{}, fmt.Errorf("negative record key digest %q does not match path", digest)
+	}
+	if _, err := NewSizeRejection(record.Key, record.Limit, record.Actual, record.Threshold); err != nil {
+		return negativeRecord{}, err
+	}
+	return record, nil
+}
+
+func (cache *NegativeCache) recordPath(digest string) string {
+	return filepath.Join(cache.directory, digest[:2], digest+sidecarSuffix)
 }
 
 func (cache *NegativeCache) Put(rejection SizeRejection) error {
@@ -91,36 +198,53 @@ func (cache *NegativeCache) Put(rejection SizeRejection) error {
 	if err != nil {
 		return fmt.Errorf("put negative cache entry: %w", err)
 	}
-	now := time.Now()
+	record := negativeRecord{
+		Key:           rejection.key,
+		Limit:         rejection.limit,
+		Actual:        rejection.actual,
+		Threshold:     rejection.threshold,
+		CreatedUnixNS: time.Now().UnixNano(),
+	}
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if cache.closed {
 		return ErrNegativeCacheClosed
 	}
+	path := cache.recordPath(digest)
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return fmt.Errorf("put negative cache entry: create directory: %w", err)
+	}
+	if err := writeJSONAtomic(path, record); err != nil {
+		return fmt.Errorf("put negative cache entry: %w", err)
+	}
 	if existing := cache.entries[digest]; existing != nil {
 		existing.rejection = rejection
-		existing.expiresAt = now.Add(cache.ttl)
 		cache.lru.MoveToFront(existing.element)
 		return nil
 	}
-	entry := &negativeEntry{rejection: rejection, expiresAt: now.Add(cache.ttl)}
+	cache.insertLocked(digest, rejection)
+	return cache.evictLocked()
+}
+
+func (cache *NegativeCache) insertLocked(digest string, rejection SizeRejection) {
+	entry := &negativeEntry{digest: digest, rejection: rejection}
 	entry.element = cache.lru.PushFront(entry)
 	cache.entries[digest] = entry
+}
+
+func (cache *NegativeCache) evictLocked() error {
 	for len(cache.entries) > cache.maxEntries {
 		oldest := cache.lru.Back()
 		if oldest == nil {
 			return errors.New("negative cache LRU is empty")
 		}
-		cache.lru.Remove(oldest)
 		entry, ok := oldest.Value.(*negativeEntry)
 		if !ok {
 			return fmt.Errorf("negative cache LRU contains %T, want *negativeEntry", oldest.Value)
 		}
-		oldestDigest, err := entry.rejection.key.digest()
-		if err != nil {
-			return fmt.Errorf("digest evicted negative cache entry: %w", err)
+		if err := cache.removeEntryLocked(entry); err != nil {
+			return fmt.Errorf("evict negative cache entry: %w", err)
 		}
-		delete(cache.entries, oldestDigest)
 	}
 	return nil
 }
@@ -133,7 +257,6 @@ func (cache *NegativeCache) Get(key Key) (SizeRejection, bool, error) {
 	if err != nil {
 		return SizeRejection{}, false, err
 	}
-	now := time.Now()
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if cache.closed {
@@ -141,10 +264,6 @@ func (cache *NegativeCache) Get(key Key) (SizeRejection, bool, error) {
 	}
 	entry := cache.entries[digest]
 	if entry == nil {
-		return SizeRejection{}, false, nil
-	}
-	if !now.Before(entry.expiresAt) {
-		cache.removeEntryLocked(digest, entry)
 		return SizeRejection{}, false, nil
 	}
 	cache.lru.MoveToFront(entry.element)
@@ -165,29 +284,40 @@ func (cache *NegativeCache) Delete(key Key) error {
 		return ErrNegativeCacheClosed
 	}
 	if entry := cache.entries[digest]; entry != nil {
-		cache.removeEntryLocked(digest, entry)
+		return cache.removeEntryLocked(entry)
 	}
 	return nil
 }
 
-func (cache *NegativeCache) DeleteCatalogVersion(catalogVersion string) error {
+// RetainCatalogVersion removes every entry recorded for another catalog version.
+func (cache *NegativeCache) RetainCatalogVersion(catalogVersion string) error {
 	if cache == nil {
-		return errors.New("delete negative catalog entries: cache is nil")
+		return errors.New("retain negative catalog entries: cache is nil")
 	}
 	if catalogVersion == "" {
-		return errors.New("delete negative catalog entries: catalog version is empty")
+		return errors.New("retain negative catalog entries: catalog version is empty")
 	}
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if cache.closed {
 		return ErrNegativeCacheClosed
 	}
-	for digest, entry := range cache.entries {
+	var errs []error
+	removed := 0
+	for _, entry := range cache.entries {
 		if entry.rejection.key.CatalogVersion == catalogVersion {
-			cache.removeEntryLocked(digest, entry)
+			continue
 		}
+		if err := cache.removeEntryLocked(entry); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		removed++
 	}
-	return nil
+	if removed > 0 {
+		slog.Debug("negative cache entries invalidated", "catalog_version", catalogVersion, "removed", removed)
+	}
+	return errors.Join(errs...)
 }
 
 func (cache *NegativeCache) Close() error {
@@ -205,7 +335,12 @@ func (cache *NegativeCache) Close() error {
 	return nil
 }
 
-func (cache *NegativeCache) removeEntryLocked(digest string, entry *negativeEntry) {
+func (cache *NegativeCache) removeEntryLocked(entry *negativeEntry) error {
 	cache.lru.Remove(entry.element)
-	delete(cache.entries, digest)
+	delete(cache.entries, entry.digest)
+	path := cache.recordPath(entry.digest)
+	if err := removeCachePath(path); err != nil {
+		return fmt.Errorf("remove negative record %q: %w", path, err)
+	}
+	return nil
 }

@@ -36,7 +36,6 @@ func TestParseDefaults(t *testing.T) {
 	assert.Equal(t, cfg.QueueCapacity, DefaultQueueCapacity)
 	assert.Equal(t, cfg.TileTimeout, DefaultTileTimeout)
 	assert.Equal(t, cfg.NegativeCacheEntries, DefaultNegativeCacheEntries)
-	assert.Equal(t, cfg.NegativeCacheTTL, DefaultNegativeCacheTTL)
 	assert.Equal(t, cfg.WriteTimeout, DefaultWriteTimeout)
 	assert.Assert(t, !cfg.Verbose)
 }
@@ -63,7 +62,6 @@ func TestParseCommandLineOverrides(t *testing.T) {
 		"--queue-capacity=4",
 		"--tile-timeout=12s",
 		"--negative-cache-entries=5",
-		"--negative-cache-ttl=13s",
 		"--write-timeout=14s",
 		"-v",
 	})
@@ -91,7 +89,6 @@ func TestParseCommandLineOverrides(t *testing.T) {
 	assert.Equal(t, cfg.QueueCapacity, int64(4))
 	assert.Equal(t, cfg.TileTimeout, 12*time.Second)
 	assert.Equal(t, cfg.NegativeCacheEntries, int64(5))
-	assert.Equal(t, cfg.NegativeCacheTTL, 13*time.Second)
 	assert.Equal(t, cfg.WriteTimeout, 14*time.Second)
 	assert.Assert(t, cfg.Verbose)
 }

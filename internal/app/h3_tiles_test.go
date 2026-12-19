@@ -27,7 +27,7 @@ func newTestTileProvider(t *testing.T) *tileProvider {
 	assert.NilError(t, err)
 	tileCache, err := cache.New(cache.Options{Root: cfg.CacheDir, MaxBytes: cfg.CacheMaxBytes, MaxEntries: cfg.CacheMaxEntries})
 	assert.NilError(t, err)
-	negative, err := cache.NewNegativeCache(int(cfg.NegativeCacheEntries), cfg.NegativeCacheTTL)
+	negative, err := cache.NewNegativeCache(cache.NegativeOptions{Root: cfg.CacheDir, MaxEntries: int(cfg.NegativeCacheEntries)})
 	assert.NilError(t, err)
 	scratch, err := cache.NewScratchPool(cfg.ScratchMaxBytes)
 	assert.NilError(t, err)

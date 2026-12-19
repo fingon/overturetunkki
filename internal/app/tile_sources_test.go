@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"testing"
-	"time"
 
 	"github.com/fingon/overturetunkki/internal/cache"
 	"github.com/fingon/overturetunkki/internal/tilequery"
@@ -113,10 +112,11 @@ func TestCachedSourcesTryCoarserCoverageAndSurfaceReadErrors(t *testing.T) {
 }
 
 func TestTileBuildRechecksPositiveAndNegativeCache(t *testing.T) {
-	tileCache, err := cache.New(cache.Options{Root: t.TempDir(), MaxBytes: 100, MaxEntries: 4})
+	cacheRoot := t.TempDir()
+	tileCache, err := cache.New(cache.Options{Root: cacheRoot, MaxBytes: 100, MaxEntries: 4})
 	assert.NilError(t, err)
 	t.Cleanup(func() { assert.NilError(t, tileCache.Close()) })
-	negative, err := cache.NewNegativeCache(4, time.Minute)
+	negative, err := cache.NewNegativeCache(cache.NegativeOptions{Root: cacheRoot, MaxEntries: 4})
 	assert.NilError(t, err)
 	t.Cleanup(func() { assert.NilError(t, negative.Close()) })
 	provider := &tileProvider{cache: tileCache, negative: negative}

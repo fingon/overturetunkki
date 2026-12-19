@@ -514,9 +514,9 @@ maintains a doubly linked LRU with reader pins and obsolete-generation priority,
 batches recency writes, and reconciles corrupt/orphan state at startup. Quota
 reservation and negative-cache policy remain separate. `ScratchPool` enforces
 deployment-wide scratch reservations with job cancellation. `NegativeCache`
-accepts only constructed row/byte size proofs, bounds them with an LRU and TTL,
-and supports catalog-version invalidation; transient failures have no insertion
-path.
+accepts only constructed row/byte size proofs, persists each as an atomic JSON
+record under `<cache_root>/negative/`, bounds them with an LRU, and retains
+only the observed catalog version; transient failures have no insertion path.
 
 Cache key: `(catalog_version, projection_id, query identity, size_policy_id)`.
 The persisted identity field is `tile`, with a canonical `xyz/z/x/y` value or canonical H3 index for a retained oversized H3 file.
@@ -636,9 +636,15 @@ all descendants covering the original square at the suggested zoom, or all four
 children when advancing one zoom. Zoom 22 is terminal for size rejections.
 H3 errors preserve the H3 fields and resolution-15 terminal behavior.
 
-Cache `tile_too_large` decisions in a separate bounded in-memory LRU with a short
-TTL, keyed identically. Do not cache transient upstream/storage failures as size
-errors. Catalog freshness checks still precede negative hits.
+Cache `tile_too_large` decisions in a separate bounded LRU, keyed identically and
+persisted on disk inside the owned cache root. Entries have no TTL: a rejection
+is deterministic for its key and stays valid until the catalog version changes.
+The first observed version after startup, and every later version change, drops
+entries recorded for any other version. At startup, load records ordered by
+creation time, remove temporary, corrupt, misplaced, or invalid records with a
+warning, and evict the oldest beyond `negative_cache_entries`. Lookup recency is
+in memory only. Do not cache transient upstream/storage failures as size errors.
+Catalog freshness checks still precede negative hits.
 
 ## Configuration and deployment
 
@@ -680,8 +686,7 @@ These defaults are starting points to validate with representative POIs.
 | `--worker-threads` | `2` | DuckDB threads per worker. |
 | `--queue-capacity` | `32` | Waiting builds. |
 | `--tile-timeout` | `5m` | Queue plus query deadline. |
-| `--negative-cache-entries` | `10000` | Maximum retained size rejections. |
-| `--negative-cache-ttl` | `5m` | Rejection lifetime. |
+| `--negative-cache-entries` | `10000` | Maximum persisted size rejections. |
 | `--write-timeout` | `30s` | Maximum response transmission time. |
 | `-v`, `--verbose` | `false` | Set default slog level to debug and record executed tile scan profiles. |
 

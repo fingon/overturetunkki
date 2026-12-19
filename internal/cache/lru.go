@@ -230,7 +230,7 @@ func (c *Cache) publish(key Key, stagingPath, currentCatalogVersion string, rese
 	}
 	lastAccess := time.Now()
 	metadata := sidecarMetadata{Key: key, SizeBytes: actualSize, Digest: actualDigest, LastAccessUnixNS: lastAccess.UnixNano()}
-	if err := writeSidecarAtomic(sidecarPath, metadata); err != nil {
+	if err := writeJSONAtomic(sidecarPath, metadata); err != nil {
 		removeErr := removeCachePath(finalPath)
 		if removeErr != nil {
 			return Entry{}, fmt.Errorf("write cache sidecar: %w; remove tile: %w", err, removeErr)
@@ -313,7 +313,7 @@ func (c *Cache) FlushRecency() error {
 			continue
 		}
 		metadata := sidecarMetadata{Key: entry.Key, SizeBytes: entry.SizeBytes, Digest: entry.Digest, LastAccessUnixNS: entry.LastAccess.UnixNano()}
-		if err := writeSidecarAtomic(entry.SidecarPath, metadata); err != nil {
+		if err := writeJSONAtomic(entry.SidecarPath, metadata); err != nil {
 			return fmt.Errorf("flush cache recency %q: %w", entry.Path, err)
 		}
 		entry.dirty = false
@@ -500,35 +500,42 @@ func (c *Cache) validateStagingPath(_ Key, stagingPath, digest string) error {
 }
 
 func readSidecar(path string) (sidecarMetadata, error) {
-	input, err := os.Open(path)
-	if err != nil {
-		return sidecarMetadata{}, fmt.Errorf("open sidecar: %w", err)
-	}
-	body, readErr := io.ReadAll(io.LimitReader(input, maxSidecarBytes+1))
-	closeErr := input.Close()
-	if readErr != nil {
-		return sidecarMetadata{}, fmt.Errorf("read sidecar: %w", readErr)
-	}
-	if closeErr != nil {
-		return sidecarMetadata{}, fmt.Errorf("close sidecar: %w", closeErr)
-	}
-	if len(body) > maxSidecarBytes {
-		return sidecarMetadata{}, fmt.Errorf("sidecar exceeds %d bytes", maxSidecarBytes)
-	}
 	var metadata sidecarMetadata
-	if err := json.Unmarshal(body, &metadata); err != nil {
-		return sidecarMetadata{}, fmt.Errorf("decode sidecar: %w", err)
+	if err := readJSONBounded(path, &metadata); err != nil {
+		return sidecarMetadata{}, err
 	}
 	return metadata, nil
 }
 
-func writeSidecarAtomic(path string, metadata sidecarMetadata) error {
-	encoded, err := json.Marshal(metadata)
+func readJSONBounded(path string, value any) error {
+	input, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("encode sidecar: %w", err)
+		return fmt.Errorf("open metadata: %w", err)
+	}
+	body, readErr := io.ReadAll(io.LimitReader(input, maxSidecarBytes+1))
+	closeErr := input.Close()
+	if readErr != nil {
+		return fmt.Errorf("read metadata: %w", readErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close metadata: %w", closeErr)
+	}
+	if len(body) > maxSidecarBytes {
+		return fmt.Errorf("metadata exceeds %d bytes", maxSidecarBytes)
+	}
+	if err := json.Unmarshal(body, value); err != nil {
+		return fmt.Errorf("decode metadata: %w", err)
+	}
+	return nil
+}
+
+func writeJSONAtomic(path string, value any) error {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Errorf("encode metadata: %w", err)
 	}
 	directory := filepath.Dir(path)
-	temporary, err := os.CreateTemp(directory, ".sidecar-*")
+	temporary, err := os.CreateTemp(directory, temporaryPrefix+"*")
 	if err != nil {
 		return fmt.Errorf("create sidecar temporary file: %w", err)
 	}

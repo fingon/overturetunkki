@@ -37,7 +37,7 @@ func TestRunDeadlineIsReturned(t *testing.T) {
 }
 
 func TestTileProviderRemembersOutputSizeRejectionWithoutByteCounts(t *testing.T) {
-	negative, err := cache.NewNegativeCache(3, time.Minute)
+	negative, err := cache.NewNegativeCache(cache.NegativeOptions{Root: t.TempDir(), MaxEntries: 3})
 	assert.NilError(t, err)
 	if err != nil {
 		return
@@ -71,6 +71,35 @@ func TestTileProviderRemembersOutputSizeRejectionWithoutByteCounts(t *testing.T)
 			}
 		})
 	}
+}
+
+func TestTileProviderReloadsRejectionsForObservedCatalogVersion(t *testing.T) {
+	root := t.TempDir()
+	current := cache.Key{CatalogVersion: "release-current", ProjectionID: testSourceProjectionID, Tile: "current", SizePolicyID: testSourcePolicyID}
+	stale := current
+	stale.CatalogVersion = "release-stale"
+	stale.Tile = "stale"
+
+	first, err := cache.NewNegativeCache(cache.NegativeOptions{Root: root, MaxEntries: 4})
+	assert.NilError(t, err)
+	writer := &tileProvider{negative: first, maxBytes: 100}
+	for _, key := range []cache.Key{current, stale} {
+		assert.NilError(t, writer.rememberSizeRejection(key, &worker.TooManyRowsError{ActualRows: 11, LimitRows: 10}))
+	}
+	assert.NilError(t, first.Close())
+
+	reopened, err := cache.NewNegativeCache(cache.NegativeOptions{Root: root, MaxEntries: 4})
+	assert.NilError(t, err)
+	t.Cleanup(func() { assert.NilError(t, reopened.Close()) })
+	restarted := &tileProvider{negative: reopened, maxBytes: 100}
+	assert.NilError(t, restarted.observeCatalogVersion(current.CatalogVersion))
+	rejection, ok, err := reopened.Get(current)
+	assert.NilError(t, err)
+	assert.Assert(t, ok)
+	assert.Assert(t, errors.Is(rejectionError(rejection), worker.ErrTooManyRows))
+	_, ok, err = reopened.Get(stale)
+	assert.NilError(t, err)
+	assert.Assert(t, !ok)
 }
 
 func TestTileProviderRejectsCoarseTilesBeforeCache(t *testing.T) {
