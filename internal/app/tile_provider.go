@@ -15,13 +15,12 @@ import (
 	"sync"
 	"time"
 
-	// Register DuckDB's database/sql driver.
-	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/fingon/overturetunkki/internal/cache"
 	"github.com/fingon/overturetunkki/internal/catalog"
 	"github.com/fingon/overturetunkki/internal/config"
 	"github.com/fingon/overturetunkki/internal/h3filter"
 	"github.com/fingon/overturetunkki/internal/httpapi"
+	"github.com/fingon/overturetunkki/internal/rowgroups"
 	"github.com/fingon/overturetunkki/internal/tilequery"
 	"github.com/fingon/overturetunkki/internal/worker"
 )
@@ -34,18 +33,18 @@ const (
 )
 
 type tileProvider struct {
-	cache              *cache.Cache
-	negative           *cache.NegativeCache
-	scheduler          *cache.Scheduler
-	scratch            *cache.ScratchPool
-	extensionDirectory string
-	assetCAFile        string
-	fields             []string
-	maxRows            int64
-	maxBytes           int64
-	minResolution      int
-	settings           worker.RuntimeSettings
-	policyID           string
+	cache         *cache.Cache
+	negative      *cache.NegativeCache
+	scheduler     *cache.Scheduler
+	scratch       *cache.ScratchPool
+	databases     databasePool
+	rowGroups     *rowgroups.Index
+	fields        []string
+	maxRows       int64
+	maxBytes      int64
+	minResolution int
+	settings      worker.RuntimeSettings
+	policyID      string
 
 	mu                 sync.Mutex
 	lastCatalogVersion string
@@ -96,19 +95,31 @@ func newTileProvider(cfg config.Config, tileCache *cache.Cache, negative *cache.
 		MaxOutputBytes:   cfg.MaxTileBytes,
 		TileTimeout:      cfg.TileTimeout,
 	}
+	instanceSettings := settings
+	instanceSettings.MemoryBytes *= cfg.WorkerCount
+	instanceSettings.Threads *= cfg.WorkerCount
+	instanceSettings.ScratchMaxBytes *= cfg.WorkerCount
+	// The locked cache root has no other owner, so this is only crash residue.
+	if err := os.RemoveAll(settings.ScratchDirectory); err != nil {
+		return nil, errors.Join(fmt.Errorf("clear scratch directory: %w", err), scheduler.Close())
+	}
+	rowGroups, err := rowgroups.NewIndex(cfg.CacheDir)
+	if err != nil {
+		return nil, errors.Join(err, scheduler.Close())
+	}
 	provider := &tileProvider{
-		cache:              tileCache,
-		negative:           negative,
-		scheduler:          scheduler,
-		scratch:            scratch,
-		extensionDirectory: cfg.ExtensionDirectory,
-		assetCAFile:        cfg.AssetCAFile,
-		fields:             append([]string(nil), cfg.Fields...),
-		maxRows:            cfg.MaxTileRows,
-		maxBytes:           cfg.MaxTileBytes,
-		minResolution:      cfg.MinTileResolution,
-		settings:           settings,
-		policyID:           sizePolicyID(cfg, minimumZoom),
+		cache:         tileCache,
+		negative:      negative,
+		scheduler:     scheduler,
+		scratch:       scratch,
+		databases:     databasePool{extensionDirectory: cfg.ExtensionDirectory, assetCAFile: cfg.AssetCAFile, settings: instanceSettings},
+		rowGroups:     rowGroups,
+		fields:        append([]string(nil), cfg.Fields...),
+		maxRows:       cfg.MaxTileRows,
+		maxBytes:      cfg.MaxTileBytes,
+		minResolution: cfg.MinTileResolution,
+		settings:      settings,
+		policyID:      sizePolicyID(cfg, minimumZoom),
 	}
 	return provider, nil
 }
@@ -367,6 +378,12 @@ func (provider *tileProvider) observeCatalogVersion(catalogVersion string) error
 		if err := provider.negative.RetainCatalogVersion(catalogVersion); err != nil {
 			return fmt.Errorf("retain negative catalog version %q: %w", catalogVersion, err)
 		}
+		if err := provider.rowGroups.RetainCatalogVersion(catalogVersion); err != nil {
+			return fmt.Errorf("retain row group catalog version %q: %w", catalogVersion, err)
+		}
+		if err := provider.databases.rotate(); err != nil {
+			return fmt.Errorf("replace DuckDB instance for catalog version %q: %w", catalogVersion, err)
+		}
 	}
 	return nil
 }
@@ -387,6 +404,9 @@ func (provider *tileProvider) Close() error {
 			closeErrors = append(closeErrors, fmt.Errorf("close tile scheduler: %w", err))
 		}
 		provider.flightsWait.Wait()
+		if err := provider.databases.Close(); err != nil {
+			closeErrors = append(closeErrors, fmt.Errorf("close tile DuckDB: %w", err))
+		}
 		if err := provider.negative.Close(); err != nil {
 			closeErrors = append(closeErrors, fmt.Errorf("close tile negative cache: %w", err))
 		}
@@ -402,117 +422,69 @@ func (provider *tileProvider) Close() error {
 }
 
 func (provider *tileProvider) executeTile(ctx context.Context, plan worker.QueryPlan, outputPath string, options tileBuildOptions) (worker.TileResult, error) {
-	request := tileExecutionRequest{
-		Cell:               plan.CellText,
-		Square:             plan.Square,
-		Fields:             append([]string(nil), provider.fields...),
-		Snapshot:           options.Snapshot,
-		SourcePaths:        options.SourcePaths,
-		MaxRows:            provider.maxRows,
-		OutputPath:         outputPath,
-		Settings:           provider.settings,
-		ExtensionDirectory: provider.extensionDirectory,
-		AssetCAFile:        provider.assetCAFile,
-	}
 	started := time.Now()
 	diagnostics := worker.TileDiagnostics{Stage: "initialize"}
 	slog.Debug("tile build started", "tile", options.Query.String(), "release", options.Snapshot.Release)
-	result, err := executeTileRequest(ctx, request, &diagnostics)
-	slog.Debug("tile build finished", "tile", options.Query.String(), "elapsed_ms", time.Since(started).Milliseconds(), "stage", diagnostics.Stage, "error", err)
+	settings := provider.settings
+	settings.MaxOutputBytes = math.MaxInt64
+	result, err := provider.runTile(ctx, worker.RuntimeTileRequest{
+		Plan:        plan,
+		Snapshot:    options.Snapshot,
+		SourcePaths: options.SourcePaths,
+		MaxRows:     provider.maxRows,
+		OutputPath:  outputPath,
+		Settings:    settings,
+		Diagnostics: &diagnostics,
+	})
+	slog.Debug("tile build finished", "tile", options.Query.String(), "elapsed_ms", time.Since(started).Milliseconds(), "stage", diagnostics.Stage, "probed", diagnostics.ProbeMS > 0, "error", err)
 	if diagnostics.MaterializeProfile != "" {
 		slog.Debug("tile scan profile", "tile", options.Query.String(), "profile", diagnostics.MaterializeProfile)
 	}
 	return result, err
 }
 
-type tileExecutionRequest struct {
-	AssetCAFile        string
-	ExtensionDirectory string
-	Square             *tilequery.Square
-	Cell               string
-	Fields             []string
-	Snapshot           catalog.Snapshot
-	MaxRows            int64
-	OutputPath         string
-	Settings           worker.RuntimeSettings
-	SourcePaths        []string
+func (provider *tileProvider) runTile(ctx context.Context, request worker.RuntimeTileRequest) (result worker.TileResult, err error) {
+	lease, err := provider.databases.acquire(ctx)
+	if err != nil {
+		return worker.TileResult{}, err
+	}
+	defer func() { err = errors.Join(err, lease.finish(err)) }()
+	request.Conn = lease.connection
+	if request.Plan.Square != nil && len(request.SourcePaths) == 0 {
+		request.ProbeRows, err = provider.checkRowGroups(ctx, lease.connection, request.Plan, request.Snapshot)
+		if err != nil {
+			return worker.TileResult{}, err
+		}
+	}
+	return worker.BuildTileWithSettings(ctx, request)
 }
 
-func (request tileExecutionRequest) query() tilequery.Query {
-	return tilequery.Query{Cell: request.Cell, Square: request.Square}
-}
-
-func executeTileRequest(ctx context.Context, request tileExecutionRequest, diagnostics *worker.TileDiagnostics) (result worker.TileResult, err error) {
-	if request.OutputPath == "" {
-		return worker.TileResult{}, errors.New("worker request output path is empty")
-	}
-	if err := request.Settings.Validate(); err != nil {
-		return worker.TileResult{}, err
-	}
-	plan, err := worker.BuildQueryPlan(request.query(), request.Fields, request.Snapshot.Schema)
+// checkRowGroups returns TooManyRowsError when footer statistics alone prove the
+// square oversized, and otherwise whether it might still exceed the row limit.
+func (provider *tileProvider) checkRowGroups(ctx context.Context, connection *sql.Conn, plan worker.QueryPlan, snapshot catalog.Snapshot) (uncertain bool, err error) {
+	assets, err := plan.SelectAssets(snapshot)
 	if err != nil {
-		return worker.TileResult{}, err
+		return false, err
 	}
-	if err := os.MkdirAll(request.Settings.ScratchDirectory, 0o750); err != nil {
-		return worker.TileResult{}, fmt.Errorf("create scratch root: %w", err)
-	}
-	scratchDirectory, err := os.MkdirTemp(request.Settings.ScratchDirectory, "build-*")
-	if err != nil {
-		return worker.TileResult{}, fmt.Errorf("create build scratch directory: %w", err)
-	}
-	defer func() { err = errors.Join(err, os.RemoveAll(scratchDirectory)) }()
-	request.Settings.ScratchDirectory = scratchDirectory
-	request.Settings.MaxOutputBytes = math.MaxInt64
-
-	database, err := sql.Open("duckdb", "")
-	if err != nil {
-		return worker.TileResult{}, fmt.Errorf("open worker DuckDB: %w", err)
-	}
-	defer func() {
-		if closeErr := database.Close(); closeErr != nil {
-			if err == nil {
-				err = fmt.Errorf("close worker DuckDB: %w", closeErr)
-				return
-			}
-			err = fmt.Errorf("%w; close worker DuckDB: %w", err, closeErr)
+	var estimate rowgroups.Estimate
+	for _, asset := range assets {
+		groups, err := provider.rowGroups.Groups(ctx, snapshot.CatalogVersion, asset, func(ctx context.Context, source string) ([]rowgroups.Group, error) {
+			groups, err := rowgroups.Fetch(ctx, connection, source)
+			return groups, worker.ClassifyUpstreamError(err)
+		})
+		if err != nil {
+			return false, fmt.Errorf("check row groups: %w", err)
 		}
-	}()
-	database.SetMaxOpenConns(1)
-	database.SetMaxIdleConns(1)
-	connection, err := database.Conn(ctx)
-	if err != nil {
-		return worker.TileResult{}, fmt.Errorf("get worker DuckDB connection: %w", err)
-	}
-	defer func() {
-		if closeErr := connection.Close(); closeErr != nil {
-			if err == nil {
-				err = fmt.Errorf("close worker DuckDB connection: %w", closeErr)
-				return
-			}
-			err = fmt.Errorf("%w; close worker DuckDB connection: %w", err, closeErr)
-		}
-	}()
-	if err := configureTileConnectionDirectory(ctx, connection, request.ExtensionDirectory); err != nil {
-		return worker.TileResult{}, err
-	}
-	if request.AssetCAFile != "" {
-		if _, err := connection.ExecContext(ctx, "SET ca_cert_file = ?", request.AssetCAFile); err != nil {
-			return worker.TileResult{}, fmt.Errorf("set asset CA file: %w", err)
-		}
-		if _, err := connection.ExecContext(ctx, "SET enable_server_cert_verification = true"); err != nil {
-			return worker.TileResult{}, fmt.Errorf("enable asset certificate verification: %w", err)
+		estimate.Add(*plan.Square, groups)
+		if estimate.MinRows > provider.maxRows {
+			break
 		}
 	}
-	return worker.BuildTileWithSettings(ctx, worker.RuntimeTileRequest{
-		Conn:        connection,
-		Plan:        plan,
-		Snapshot:    request.Snapshot,
-		MaxRows:     request.MaxRows,
-		OutputPath:  request.OutputPath,
-		Settings:    request.Settings,
-		Diagnostics: diagnostics,
-		SourcePaths: request.SourcePaths,
-	})
+	slog.Debug("tile rows estimated", "tile", plan.Square.String(), "min_rows", estimate.MinRows, "max_rows", estimate.MaxRows)
+	if estimate.MinRows > provider.maxRows {
+		return false, &worker.TooManyRowsError{ActualRows: estimate.MinRows, LimitRows: provider.maxRows}
+	}
+	return estimate.MaxRows > provider.maxRows, nil
 }
 
 func rejectionError(rejection cache.SizeRejection) error {

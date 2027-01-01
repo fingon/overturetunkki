@@ -184,7 +184,7 @@ func TestMaterializeCandidatesUsesOnlyTheConfiguredRowAllowance(t *testing.T) {
 	}
 	_, err := materializeCandidates(context.Background(), connection, query, 2)
 	assert.Assert(t, errors.Is(err, ErrTooManyRows))
-	assert.ErrorContains(t, err, "produced 3 rows")
+	assert.ErrorContains(t, err, "at least 3 rows")
 	var count int64
 	err = connection.QueryRowContext(context.Background(), "SELECT count(*) FROM "+candidateTableName).Scan(&count)
 	assert.Assert(t, err != nil)

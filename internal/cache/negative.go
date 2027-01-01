@@ -167,7 +167,7 @@ func readNegativeRecord(path string) (negativeRecord, error) {
 		return negativeRecord{}, errors.New("unexpected negative cache file")
 	}
 	var record negativeRecord
-	if err := readJSONBounded(path, &record); err != nil {
+	if err := ReadJSONBounded(path, &record); err != nil {
 		return negativeRecord{}, err
 	}
 	digest, err := record.Key.digest()
@@ -214,7 +214,7 @@ func (cache *NegativeCache) Put(rejection SizeRejection) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return fmt.Errorf("put negative cache entry: create directory: %w", err)
 	}
-	if err := writeJSONAtomic(path, record); err != nil {
+	if err := WriteJSONAtomic(path, record); err != nil {
 		return fmt.Errorf("put negative cache entry: %w", err)
 	}
 	if existing := cache.entries[digest]; existing != nil {

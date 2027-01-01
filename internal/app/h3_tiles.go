@@ -153,9 +153,67 @@ func h3SquareCover(query tilequery.Query) ([]tilequery.Square, error) {
 	return tilequery.Cover(coverBounds)
 }
 
+// precheckSquares finds provably oversized source squares before any sibling
+// is downloaded. Squares available from the cache need no upstream statistics.
+func (provider *tileProvider) precheckSquares(ctx context.Context, generation catalog.Generation, key cache.Key, cover []tilequery.Square) error {
+	if len(cover) < 2 {
+		return nil
+	}
+	var missing []tilequery.Square
+	for _, square := range cover {
+		squareKey := key
+		squareKey.Tile = square.String()
+		cached, err := provider.hasSource(squareKey, square)
+		if err != nil {
+			return err
+		}
+		if cached {
+			continue
+		}
+		rejection, rejected, err := provider.negative.Get(squareKey)
+		if err != nil {
+			return fmt.Errorf("check source square negative cache: %w", err)
+		}
+		if rejected {
+			return &worker.SourceSquareError{Square: square, Err: rejectionError(rejection)}
+		}
+		missing = append(missing, square)
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	precheckKey := key
+	precheckKey.Tile += ":precheck"
+	return provider.scheduler.DoTransient(ctx, precheckKey, func(jobContext context.Context) (err error) {
+		lease, err := provider.databases.acquire(jobContext)
+		if err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, lease.finish(err)) }()
+		for _, square := range missing {
+			plan, err := worker.BuildQueryPlan(tilequery.Query{Square: &square}, provider.fields, generation.Snapshot.Schema)
+			if err != nil {
+				return err
+			}
+			if _, err := provider.checkRowGroups(jobContext, lease.connection, plan, generation.Snapshot); err != nil {
+				if !errors.Is(err, worker.ErrTooManyRows) {
+					return err
+				}
+				squareKey := key
+				squareKey.Tile = square.String()
+				return &worker.SourceSquareError{Square: square, Err: errors.Join(err, provider.rememberSizeRejection(squareKey, err))}
+			}
+		}
+		return nil
+	})
+}
+
 func (provider *tileProvider) composeH3(ctx context.Context, generation catalog.Generation, key cache.Key, query tilequery.Query) (tile httpapi.Tile, reservation *cache.ScratchReservation, err error) {
 	cover, err := h3SquareCover(query)
 	if err != nil {
+		return tile, nil, err
+	}
+	if err := provider.precheckSquares(ctx, generation, key, cover); err != nil {
 		return tile, nil, err
 	}
 	sources := tileSources{}

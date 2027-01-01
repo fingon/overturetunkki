@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	_ "github.com/duckdb/duckdb-go/v2"
 	"golang.org/x/sys/unix"
@@ -171,4 +172,18 @@ func openDuckDBConnection(tb testing.TB) *sql.Conn {
 	}
 	tb.Cleanup(func() { assert.NilError(tb, connection.Close()) })
 	return connection
+}
+
+func TestCopySpillsWithinInstanceLimits(t *testing.T) {
+	connection := openDuckDBConnection(t)
+	settings := RuntimeSettings{
+		MemoryBytes: 64 << 20, Threads: 1, ScratchDirectory: t.TempDir(), ScratchMaxBytes: 1 << 30,
+		MaxOutputBytes: math.MaxInt64, TileTimeout: time.Minute,
+	}
+	assert.NilError(t, ApplyRuntimeSettings(t.Context(), connection, settings))
+	const source = "SELECT md5(i::VARCHAR) AS id, md5((i + 1)::VARCHAR) || md5((i + 2)::VARCHAR) AS payload FROM range(1200000) AS source(i) ORDER BY id"
+	outputPath := filepath.Join(t.TempDir(), "tile.parquet")
+	request := CopyRequest{Conn: connection, Query: parquetCopySQL(source, outputPath), OutputPath: outputPath, MaxBytes: math.MaxInt64}
+	_, err := CopyWithOutputLimit(t.Context(), request)
+	assert.NilError(t, err)
 }

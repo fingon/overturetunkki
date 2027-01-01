@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -351,12 +350,6 @@ func TestBBoxPruningMatchesUnprunedMembership(t *testing.T) {
 			unpruned := queryIDs(t, membershipQuery{connection: connection, predicate: bboxValidSQL, cell: cell})
 			pruned := queryIDs(t, membershipQuery{connection: connection, predicate: predicate, predicateArgs: predicateArgs, cell: cell})
 			assert.DeepEqual(t, pruned, unpruned)
-			branched := make([]int64, 0)
-			for _, branch := range bounds.DuckDBBBoxBranches() {
-				branched = append(branched, queryIDs(t, membershipQuery{connection: connection, predicate: branch.Predicate, predicateArgs: branch.Args, cell: cell})...)
-			}
-			slices.Sort(branched)
-			assert.DeepEqual(t, branched, unpruned)
 
 			candidateCount := countCandidates(t, connection, predicate, predicateArgs)
 			assert.Assert(t, candidateCount >= int64(len(unpruned)))
@@ -369,7 +362,7 @@ func TestBBoxPruningMatchesUnprunedMembership(t *testing.T) {
 	assert.Assert(t, sawPruning)
 }
 
-func TestBBoxBranchesExcludeInvalidAndNullBounds(t *testing.T) {
+func TestBBoxPredicateExcludesInvalidAndNullBounds(t *testing.T) {
 	connection := openDuckDBConnection(t)
 	cell := mustCell(t, 60.168, 24.943, 10)
 	center := mustCellCenter(t, cell)
@@ -408,15 +401,13 @@ func TestBBoxBranchesExcludeInvalidAndNullBounds(t *testing.T) {
 			assert.NilError(t, err)
 			_, err = connection.ExecContext(t.Context(), "CREATE OR REPLACE VIEW points AS SELECT * FROM read_parquet('"+strings.ReplaceAll(filePath, "'", "''")+"')")
 			assert.NilError(t, err)
-			branched := make([]int64, 0)
-			for _, branch := range bounds.DuckDBBBoxBranches() {
-				branched = append(branched, queryIDs(t, membershipQuery{connection: connection, predicate: branch.Predicate, predicateArgs: branch.Args, cell: cell})...)
-			}
-			assert.DeepEqual(t, branched, queryIDs(t, membershipQuery{connection: connection, predicate: bboxValidSQL, cell: cell}))
-			if index < 2 {
-				assert.DeepEqual(t, branched, []int64{int64(index)})
+			predicate, predicateArgs := bounds.DuckDBBBoxPredicate()
+			selected := queryIDs(t, membershipQuery{connection: connection, predicate: predicate, predicateArgs: predicateArgs, cell: cell})
+			assert.DeepEqual(t, selected, queryIDs(t, membershipQuery{connection: connection, predicate: bboxValidSQL, cell: cell}))
+			if index == 0 {
+				assert.DeepEqual(t, selected, []int64{0})
 			} else {
-				assert.Equal(t, len(branched), 0)
+				assert.Equal(t, len(selected), 0)
 			}
 		})
 	}

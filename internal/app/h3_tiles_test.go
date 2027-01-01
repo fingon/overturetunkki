@@ -52,7 +52,7 @@ func TestH3StopsAtOversizedSourceWithoutRecursion(t *testing.T) {
 	for _, limit := range []cache.RejectionLimit{cache.RejectionLimitRows, cache.RejectionLimitBytes} {
 		t.Run(string(limit), func(t *testing.T) {
 			provider := newTestTileProvider(t)
-			provider.extensionDirectory = os.Getenv(duckdbExtensionDirectoryEnv)
+			provider.databases.extensionDirectory = os.Getenv(duckdbExtensionDirectoryEnv)
 			generation, query := testH3Generation(t)
 			cover, err := h3SquareCover(query)
 			assert.NilError(t, err)
@@ -79,7 +79,7 @@ func TestH3StopsAtOversizedSourceWithoutRecursion(t *testing.T) {
 
 func TestH3UsesItsOwnProvenSizeRejection(t *testing.T) {
 	provider := newTestTileProvider(t)
-	provider.extensionDirectory = os.Getenv(duckdbExtensionDirectoryEnv)
+	provider.databases.extensionDirectory = os.Getenv(duckdbExtensionDirectoryEnv)
 	generation, query := testH3Generation(t)
 	key := cache.Key{CatalogVersion: generation.Snapshot.CatalogVersion, ProjectionID: generation.Snapshot.ProjectionID, Tile: query.Cell, SizePolicyID: provider.policyID}
 	assert.NilError(t, provider.rememberSizeRejection(key, &worker.TooManyRowsError{ActualRows: provider.maxRows + 1, LimitRows: provider.maxRows}))
@@ -94,7 +94,7 @@ func TestH3TemporaryResultSharingAndCleanup(t *testing.T) {
 		t.Skip("requires bundled DuckDB extensions")
 	}
 	provider := newTestTileProvider(t)
-	provider.extensionDirectory = os.Getenv(duckdbExtensionDirectoryEnv)
+	provider.databases.extensionDirectory = os.Getenv(duckdbExtensionDirectoryEnv)
 	generation, query := testH3Generation(t)
 	cover, err := h3SquareCover(query)
 	assert.NilError(t, err)
@@ -145,7 +145,7 @@ func TestH3TemporaryResultSharingAndCleanup(t *testing.T) {
 
 func TestH3CallerCancellationRemovesFlight(t *testing.T) {
 	provider := newTestTileProvider(t)
-	provider.extensionDirectory = os.Getenv(duckdbExtensionDirectoryEnv)
+	provider.databases.extensionDirectory = os.Getenv(duckdbExtensionDirectoryEnv)
 	generation, query := testH3Generation(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -173,7 +173,7 @@ func TestH3CoverForPolarAndBoundaryCells(t *testing.T) {
 
 func TestTemporaryReaderCloseIsIdempotent(t *testing.T) {
 	provider := newTestTileProvider(t)
-	provider.extensionDirectory = os.Getenv(duckdbExtensionDirectoryEnv)
+	provider.databases.extensionDirectory = os.Getenv(duckdbExtensionDirectoryEnv)
 	key := cache.Key{CatalogVersion: "catalog", ProjectionID: "projection", Tile: "temporary", SizePolicyID: provider.policyID}
 	file, err := provider.cache.CreateStaging(key)
 	assert.NilError(t, err)

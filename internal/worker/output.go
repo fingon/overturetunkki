@@ -48,25 +48,6 @@ type CopyRequest struct {
 	MaxBytes   int64
 }
 
-func DisableCopySpill(ctx context.Context, conn *sql.Conn) error {
-	if ctx == nil {
-		return errors.New("disable COPY spill: context is nil")
-	}
-	if conn == nil {
-		return errors.New("disable COPY spill: nil DuckDB connection")
-	}
-	statements := []string{
-		"SET temp_directory = ''",
-		"SET max_temp_directory_size = '0B'",
-	}
-	for _, statement := range statements {
-		if _, err := conn.ExecContext(ctx, statement); err != nil {
-			return fmt.Errorf("execute COPY spill guard %q: %w", statement, err)
-		}
-	}
-	return nil
-}
-
 func CopyWithOutputLimit(ctx context.Context, request CopyRequest) (CopyResult, error) {
 	if ctx == nil {
 		return CopyResult{}, errors.New("COPY output guard: context is nil")
@@ -82,10 +63,6 @@ func CopyWithOutputLimit(ctx context.Context, request CopyRequest) (CopyResult, 
 	}
 	if request.MaxBytes <= 0 {
 		return CopyResult{}, fmt.Errorf("COPY output guard: byte limit must be positive, got %d", request.MaxBytes)
-	}
-
-	if err := DisableCopySpill(ctx, request.Conn); err != nil {
-		return CopyResult{}, cleanupAfterFailure(request.OutputPath, classifyWorkerError(err))
 	}
 
 	if _, err := request.Conn.ExecContext(ctx, request.Query); err != nil {

@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/fingon/overturetunkki/internal/cache"
 	"github.com/fingon/overturetunkki/internal/catalog"
@@ -39,7 +38,7 @@ func TestCompletedOversizedTilesAreRetained(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			provider := newTestTileProvider(t)
 			provider.minResolution = 0
-			provider.extensionDirectory = os.Getenv(duckdbExtensionDirectoryEnv)
+			provider.databases.extensionDirectory = os.Getenv(duckdbExtensionDirectoryEnv)
 			generation, h3Query := testH3Generation(t)
 			seedSquare(t, provider, generation, tilequery.Square{})
 			query := h3Query
@@ -84,7 +83,7 @@ func TestOversizedTileThatCannotFitCacheIsDiscarded(t *testing.T) {
 	}
 	provider := newTestTileProvider(t)
 	provider.minResolution = 0
-	provider.extensionDirectory = os.Getenv(duckdbExtensionDirectoryEnv)
+	provider.databases.extensionDirectory = os.Getenv(duckdbExtensionDirectoryEnv)
 	generation, _ := testH3Generation(t)
 	query := tilequery.Query{Square: &tilequery.Square{Z: 1, X: 1, Y: 0}}
 	seedSquare(t, provider, generation, tilequery.Square{})
@@ -110,33 +109,4 @@ func TestOversizedTileThatCannotFitCacheIsDiscarded(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Assert(t, found)
 	assert.Equal(t, rejection.Limit(), cache.RejectionLimitBytes)
-}
-
-func TestConcurrentBuildScratchIsolation(t *testing.T) {
-	directory := os.Getenv(duckdbExtensionDirectoryEnv)
-	if directory == "" {
-		t.Skip("make test supplies pinned extensions")
-	}
-	generation, query := testH3Generation(t)
-	scratchRoot := t.TempDir()
-	sourcePath, err := filepath.Abs(filepath.Join("..", "..", "testdata", "geoparquet", "places.parquet"))
-	assert.NilError(t, err)
-	start := make(chan struct{})
-	errorsDone := make(chan error, 2)
-	for range 2 {
-		request := tileExecutionRequest{
-			Cell: query.Cell, Fields: []string{"id", "geometry", "names"}, Snapshot: generation.Snapshot,
-			SourcePaths: []string{sourcePath},
-			OutputPath:  filepath.Join(t.TempDir(), "tile.parquet"), MaxRows: 100_000, ExtensionDirectory: directory,
-			Settings: worker.RuntimeSettings{MemoryBytes: 64 << 20, Threads: 1, ScratchDirectory: scratchRoot, ScratchMaxBytes: 1 << 20, MaxOutputBytes: 8 << 20, TileTimeout: 10 * time.Second},
-		}
-		go func() { <-start; _, err := executeTileRequest(t.Context(), request, nil); errorsDone <- err }()
-	}
-	close(start)
-	for range 2 {
-		assert.NilError(t, <-errorsDone)
-	}
-	directories, err := os.ReadDir(scratchRoot)
-	assert.NilError(t, err)
-	assert.Equal(t, len(directories), 0)
 }

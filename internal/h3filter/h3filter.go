@@ -20,7 +20,7 @@ const (
 	maxLongitudeDeg          = 180.0
 	angularMarginRad         = 1e-12
 	bboxLatitudeValidSQL     = "bbox.ymin IS NOT NULL AND bbox.ymax IS NOT NULL AND bbox.ymin >= -90 AND bbox.ymax <= 90 AND bbox.ymin <= bbox.ymax"
-	bboxLongitudeValidSQL    = "bbox.xmin IS NOT NULL AND bbox.xmax IS NOT NULL AND bbox.xmin >= -180 AND bbox.xmin <= 180 AND bbox.xmax >= -180 AND bbox.xmax <= 180"
+	bboxLongitudeValidSQL    = "bbox.xmin IS NOT NULL AND bbox.xmax IS NOT NULL AND bbox.xmin >= -180 AND bbox.xmin <= 180 AND bbox.xmax >= -180 AND bbox.xmax <= 180 AND bbox.xmin <= bbox.xmax"
 	bboxValidSQL             = "(" + bboxLatitudeValidSQL + ") AND (" + bboxLongitudeValidSQL + ")"
 )
 
@@ -33,11 +33,6 @@ type Bounds struct {
 	LatitudeMinDeg     float64
 	LatitudeMaxDeg     float64
 	LongitudeIntervals []LongitudeInterval
-}
-
-type BBoxQueryBranch struct {
-	Predicate string
-	Args      []any
 }
 
 func GlobalBounds() Bounds {
@@ -213,42 +208,20 @@ func (bounds Bounds) IsGlobal() bool {
 		bounds.LongitudeIntervals[0].MaxDeg >= maxLongitudeDeg
 }
 
+// DuckDBBBoxPredicate selects valid source bboxes overlapping the bounds. Source
+// bboxes crossing the antimeridian are invalid: matching them defeats Parquet
+// row-group pruning, and point features never need them.
 func (bounds Bounds) DuckDBBBoxPredicate() (string, []any) {
-	branches := bounds.DuckDBBBoxBranches()
-	predicates := make([]string, 0, len(branches))
-	var args []any
-	for _, branch := range branches {
-		predicates = append(predicates, "("+branch.Predicate+")")
-		args = append(args, branch.Args...)
-	}
-	return "(" + joinPredicates(predicates) + ")", args
-}
-
-func (bounds Bounds) DuckDBBBoxBranches() []BBoxQueryBranch {
 	if bounds.IsGlobal() || len(bounds.LongitudeIntervals) == 0 {
-		return []BBoxQueryBranch{{Predicate: bboxValidSQL}}
+		return bboxValidSQL, nil
 	}
-	ordinaryLongitude := make([]string, 0, len(bounds.LongitudeIntervals))
-	wrappedLongitude := make([]string, 0, len(bounds.LongitudeIntervals))
-	ordinaryArgs := []any{bounds.LatitudeMinDeg, bounds.LatitudeMaxDeg}
-	wrappedArgs := append([]any(nil), ordinaryArgs...)
+	longitude := make([]string, 0, len(bounds.LongitudeIntervals))
+	args := []any{bounds.LatitudeMinDeg, bounds.LatitudeMaxDeg}
 	for _, interval := range bounds.LongitudeIntervals {
-		ordinaryLongitude = append(ordinaryLongitude, "(bbox.xmax >= ? AND bbox.xmin <= ?)")
-		wrappedLongitude = append(wrappedLongitude, "(bbox.xmin <= ? OR bbox.xmax >= ?)")
-		ordinaryArgs = append(ordinaryArgs, interval.MinDeg, interval.MaxDeg)
-		wrappedArgs = append(wrappedArgs, interval.MaxDeg, interval.MinDeg)
+		longitude = append(longitude, "(bbox.xmax >= ? AND bbox.xmin <= ?)")
+		args = append(args, interval.MinDeg, interval.MaxDeg)
 	}
-	latitudeOverlapSQL := "bbox.ymax >= ? AND bbox.ymin <= ?"
-	return []BBoxQueryBranch{
-		{
-			Predicate: bboxValidSQL + " AND bbox.xmin <= bbox.xmax AND " + latitudeOverlapSQL + " AND (" + joinPredicates(ordinaryLongitude) + ")",
-			Args:      ordinaryArgs,
-		},
-		{
-			Predicate: bboxValidSQL + " AND bbox.xmin > bbox.xmax AND " + latitudeOverlapSQL + " AND (" + joinPredicates(wrappedLongitude) + ")",
-			Args:      wrappedArgs,
-		},
-	}
+	return bboxValidSQL + " AND bbox.ymax >= ? AND bbox.ymin <= ? AND (" + joinPredicates(longitude) + ")", args
 }
 
 func CellContains(latitudeDeg, longitudeDeg float64, requestedCell h3.Cell) (bool, error) {

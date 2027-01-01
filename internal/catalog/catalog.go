@@ -32,7 +32,7 @@ const (
 	DefaultMaxResponseBytes        int64 = 16 * 1024 * 1024
 	DefaultProjectionH3Semantics         = "latlng-to-cell-v1"
 	DefaultProjectionXYZSemantics        = "xyz-webmercator-half-open-polar-empty-id-order-v1"
-	DefaultProjectionBBoxSemantics       = "valid-bbox-only-v1"
+	DefaultProjectionBBoxSemantics       = "valid-bbox-only-v2"
 	DefaultProjectionWriter              = "geoparquet-1.1-wkb-zstd-v1"
 
 	stacCatalogType       = "Catalog"

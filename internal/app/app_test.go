@@ -9,6 +9,7 @@ import (
 	"github.com/fingon/overturetunkki/internal/cache"
 	"github.com/fingon/overturetunkki/internal/catalog"
 	"github.com/fingon/overturetunkki/internal/config"
+	"github.com/fingon/overturetunkki/internal/rowgroups"
 	"github.com/fingon/overturetunkki/internal/tilequery"
 	"github.com/fingon/overturetunkki/internal/worker"
 	"github.com/uber/h3-go/v4"
@@ -91,7 +92,9 @@ func TestTileProviderReloadsRejectionsForObservedCatalogVersion(t *testing.T) {
 	reopened, err := cache.NewNegativeCache(cache.NegativeOptions{Root: root, MaxEntries: 4})
 	assert.NilError(t, err)
 	t.Cleanup(func() { assert.NilError(t, reopened.Close()) })
-	restarted := &tileProvider{negative: reopened, maxBytes: 100}
+	rowGroups, err := rowgroups.NewIndex(root)
+	assert.NilError(t, err)
+	restarted := &tileProvider{negative: reopened, rowGroups: rowGroups, maxBytes: 100}
 	assert.NilError(t, restarted.observeCatalogVersion(current.CatalogVersion))
 	rejection, ok, err := reopened.Get(current)
 	assert.NilError(t, err)

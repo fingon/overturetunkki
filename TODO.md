@@ -180,3 +180,13 @@ items below are completed;
 - [x] Use DuckDB installation during Go/native service open for missing extensions;
   retain signature verification and offline reuse, and preserve explicit
   directories and checksum-pinned ko bundled assets.
+
+## 10. Upstream politeness
+
+- [x] Share one DuckDB instance between builds so footers and source ranges are
+  downloaded once; replace it on catalog changes and fatal DuckDB errors.
+- [x] Persist row-group statistics per catalog version and reject provably
+  oversized squares from them, probing only `bbox` for uncertain squares.
+- [x] Check all uncached H3 source squares before downloading the first.
+- [x] Treat source bboxes crossing the antimeridian as invalid, removing a scan
+  that Parquet statistics could not prune.

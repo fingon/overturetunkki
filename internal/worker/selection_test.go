@@ -172,7 +172,7 @@ func TestEmptySelectionPreservesNestedOutputSchema(t *testing.T) {
 	assert.Equal(t, validation.RowCount, int64(0))
 }
 
-func TestCandidateBranchUnionAppliesOneGlobalRowLimit(t *testing.T) {
+func TestCandidateQueryLimitsRowsAndExcludesInvalidBBoxes(t *testing.T) {
 	connection := openDuckDBConnection(t)
 	cell := testCell(t)
 	center, err := cell.LatLng()
@@ -230,7 +230,7 @@ func TestCandidateBranchUnionAppliesOneGlobalRowLimit(t *testing.T) {
 			assert.Equal(t, tooMany.ActualRows, test.maxRows+1)
 		} else {
 			assert.NilError(t, err)
-			assert.Equal(t, rows.rowCount, int64(3))
+			assert.Equal(t, rows.rowCount, int64(2))
 			assert.NilError(t, rows.drop(t.Context(), connection))
 		}
 	}

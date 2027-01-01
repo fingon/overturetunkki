@@ -49,6 +49,8 @@ type RuntimeTileRequest struct {
 	Settings    RuntimeSettings
 	Diagnostics *TileDiagnostics
 	SourcePaths []string
+	// ProbeRows counts contained rows from source bboxes before reading other columns.
+	ProbeRows bool
 }
 
 func (settings RuntimeSettings) Validate() error {
@@ -78,6 +80,7 @@ func (settings RuntimeSettings) Validate() error {
 	return nil
 }
 
+// ApplyRuntimeSettings configures limits shared by every connection of the instance.
 func ApplyRuntimeSettings(ctx context.Context, conn *sql.Conn, settings RuntimeSettings) error {
 	if ctx == nil {
 		return errors.New("configure DuckDB: context is nil")
@@ -108,6 +111,7 @@ func ApplyRuntimeSettings(ctx context.Context, conn *sql.Conn, settings RuntimeS
 	return nil
 }
 
+// BuildTileWithSettings builds on an instance configured by ApplyRuntimeSettings.
 func BuildTileWithSettings(ctx context.Context, request RuntimeTileRequest) (TileResult, error) {
 	if ctx == nil {
 		return TileResult{}, errors.New("build tile with settings: context is nil")
@@ -117,9 +121,6 @@ func BuildTileWithSettings(ctx context.Context, request RuntimeTileRequest) (Til
 	}
 	tileContext, cancel := context.WithTimeout(ctx, request.Settings.TileTimeout)
 	defer cancel()
-	if err := ApplyRuntimeSettings(tileContext, request.Conn, request.Settings); err != nil {
-		return TileResult{}, classifyWorkerError(err)
-	}
 	if request.Diagnostics != nil {
 		request.Diagnostics.ProfileEnabled = request.Settings.Profile
 	}
@@ -132,6 +133,7 @@ func BuildTileWithSettings(ctx context.Context, request RuntimeTileRequest) (Til
 		MaxBytes:    request.Settings.MaxOutputBytes,
 		Diagnostics: request.Diagnostics,
 		SourcePaths: request.SourcePaths,
+		ProbeRows:   request.ProbeRows,
 	})
 	if err != nil {
 		return TileResult{}, classifyWorkerError(err)
@@ -180,11 +182,29 @@ func cleanupInvalidOutput(path string, cause error) error {
 	return cause
 }
 
+// ClassifyUpstreamError classifies a failure to read source metadata.
+func ClassifyUpstreamError(err error) error {
+	classified := classifyWorkerError(err)
+	if classified == nil || isClassified(classified) {
+		return classified
+	}
+	return fmt.Errorf("%w: %w", ErrUpstream, err)
+}
+
+func isClassified(err error) bool {
+	for _, class := range []error{ErrOutputTooLarge, ErrDiskFailure, ErrOutOfMemory, ErrUpstream, ErrTileTimeout, ErrTileCanceled, ErrInvalidOutput} {
+		if errors.Is(err, class) {
+			return true
+		}
+	}
+	return false
+}
+
 func classifyWorkerError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, ErrOutputTooLarge) || errors.Is(err, ErrDiskFailure) || errors.Is(err, ErrOutOfMemory) || errors.Is(err, ErrUpstream) || errors.Is(err, ErrTileTimeout) || errors.Is(err, ErrTileCanceled) || errors.Is(err, ErrInvalidOutput) {
+	if isClassified(err) {
 		return err
 	}
 	if errors.Is(err, context.DeadlineExceeded) {

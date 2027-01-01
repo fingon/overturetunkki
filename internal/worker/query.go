@@ -88,6 +88,7 @@ type TileBuildRequest struct {
 	MaxBytes    int64
 	Diagnostics *TileDiagnostics
 	SourcePaths []string
+	ProbeRows   bool
 }
 
 type candidateCopyRequest struct {
@@ -108,13 +109,14 @@ func (err *SourceSquareError) Error() string {
 }
 func (err *SourceSquareError) Unwrap() error { return err.Err }
 
+// TooManyRowsError reports a proven lower bound of the row count.
 type TooManyRowsError struct {
 	ActualRows int64
 	LimitRows  int64
 }
 
 func (err *TooManyRowsError) Error() string {
-	return fmt.Sprintf("candidate query produced %d rows, limit is %d rows", err.ActualRows, err.LimitRows)
+	return fmt.Sprintf("tile contains at least %d rows, limit is %d rows", err.ActualRows, err.LimitRows)
 }
 
 func (*TooManyRowsError) Unwrap() error {
@@ -162,21 +164,17 @@ func BuildCandidateQuery(plan QueryPlan, snapshot catalog.Snapshot, maxRows int6
 	for index := range assetURLs {
 		placeholders[index] = "?"
 	}
-	branches := bounds.DuckDBBBoxBranches()
-	queries := make([]string, 0, len(branches))
-	var args []any
-	for _, branch := range branches {
-		queries = append(queries, fmt.Sprintf("SELECT %s FROM read_parquet([%s]) WHERE (%s) AND %s",
-			projectionSQL, strings.Join(placeholders, ", "), branch.Predicate, plan.membershipSQL()))
-		for _, assetURL := range assetURLs {
-			args = append(args, assetURL)
-		}
-		args = append(args, branch.Args...)
-		args = append(args, plan.membershipArgs()...)
+	predicate, predicateArgs := bounds.DuckDBBBoxPredicate()
+	args := make([]any, 0, len(assetURLs)+len(predicateArgs)+1)
+	for _, assetURL := range assetURLs {
+		args = append(args, assetURL)
 	}
+	args = append(args, predicateArgs...)
+	args = append(args, plan.membershipArgs()...)
 	args = append(args, rowLimit)
 	return PreparedQuery{
-		SQL:                "SELECT * FROM (" + strings.Join(queries, " UNION ALL ") + ") AS candidates LIMIT ?",
+		SQL: fmt.Sprintf("SELECT %s FROM read_parquet([%s]) WHERE (%s) AND %s LIMIT ?",
+			projectionSQL, strings.Join(placeholders, ", "), predicate, plan.membershipSQL()),
 		Args:               args,
 		SelectedAssetCount: selectedCount,
 		SelectedAssetBytes: selectedBytes,
@@ -267,6 +265,14 @@ func BuildTile(ctx context.Context, request TileBuildRequest) (CopyResult, error
 	if err != nil {
 		return CopyResult{}, err
 	}
+	if request.ProbeRows {
+		finishProbe := request.Diagnostics.start(tileStageProbe)
+		err := probeRows(ctx, request)
+		finishProbe()
+		if err != nil {
+			return CopyResult{}, err
+		}
+	}
 	finishMaterialize := request.Diagnostics.start(tileStageMaterialize)
 	candidates, err := materializeCandidates(ctx, request.Conn, query, request.MaxRows)
 	finishMaterialize()
@@ -293,6 +299,53 @@ func BuildTile(ctx context.Context, request TileBuildRequest) (CopyResult, error
 		return CopyResult{}, dropErr
 	}
 	return copyResult, nil
+}
+
+// BuildRowProbe counts rows whose whole source bbox lies inside the square,
+// reading only bbox columns. The count is a lower bound of the tile's rows.
+func BuildRowProbe(plan QueryPlan, snapshot catalog.Snapshot, maxRows int64) (PreparedQuery, error) {
+	if plan.Square == nil {
+		return PreparedQuery{}, errors.New("build row probe: plan has no square")
+	}
+	rowLimit, err := CandidateRowLimit(maxRows)
+	if err != nil {
+		return PreparedQuery{}, fmt.Errorf("build row probe: %w", err)
+	}
+	assets, err := plan.SelectAssets(snapshot)
+	if err != nil {
+		return PreparedQuery{}, err
+	}
+	if len(assets) == 0 {
+		return PreparedQuery{}, errors.New("build row probe: no asset intersects the square")
+	}
+	args := make([]any, 0, len(assets)+5)
+	for _, asset := range assets {
+		args = append(args, asset.Href)
+	}
+	bounds := plan.Square.Bounds()
+	args = append(args, bounds.WestDeg, bounds.EastDeg, bounds.SouthDeg, bounds.NorthDeg, rowLimit)
+	placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(assets)), ", ")
+	return PreparedQuery{
+		SQL: "SELECT count(*) FROM (SELECT 1 FROM read_parquet([" + placeholders + "]) WHERE " +
+			"bbox.xmin > ? AND bbox.xmax < ? AND bbox.ymin > ? AND bbox.ymax < ? AND " +
+			"bbox.xmin <= bbox.xmax AND bbox.ymin <= bbox.ymax LIMIT ?)",
+		Args: args,
+	}, nil
+}
+
+func probeRows(ctx context.Context, request TileBuildRequest) error {
+	query, err := BuildRowProbe(request.Plan, request.Snapshot, request.MaxRows)
+	if err != nil {
+		return err
+	}
+	var rowCount int64
+	if err := request.Conn.QueryRowContext(ctx, query.SQL, query.Args...).Scan(&rowCount); err != nil {
+		return ClassifyUpstreamError(fmt.Errorf("probe tile rows: %w", err))
+	}
+	if rowCount > request.MaxRows {
+		return &TooManyRowsError{ActualRows: rowCount, LimitRows: request.MaxRows}
+	}
+	return nil
 }
 
 func materializeCandidates(ctx context.Context, conn *sql.Conn, query PreparedQuery, maxRows int64) (candidateRows, error) {
@@ -464,42 +517,63 @@ func ParseCanonicalCell(value string) (h3.Cell, error) {
 	return cell, nil
 }
 
+// SelectAssets returns the validated manifest assets intersecting the plan.
+func (plan QueryPlan) SelectAssets(snapshot catalog.Snapshot) ([]catalog.Asset, error) {
+	bounds, err := plan.bounds()
+	if err != nil {
+		return nil, fmt.Errorf("select assets: %w", err)
+	}
+	return selectAssets(snapshot, bounds)
+}
+
 func pinnedAssetURLs(snapshot catalog.Snapshot, bounds h3filter.Bounds) (assetURLs []string, selectedBytes int64, err error) {
+	assets, err := selectAssets(snapshot, bounds)
+	if err != nil {
+		return nil, 0, err
+	}
+	assetURLs = make([]string, 0, len(assets))
+	for _, asset := range assets {
+		assetURLs = append(assetURLs, asset.Href)
+		selectedBytes += asset.SizeBytes
+	}
+	return assetURLs, selectedBytes, nil
+}
+
+func selectAssets(snapshot catalog.Snapshot, bounds h3filter.Bounds) ([]catalog.Asset, error) {
 	if len(snapshot.Manifest) == 0 {
-		return nil, 0, errors.New("build candidate query: catalog manifest is empty")
+		return nil, errors.New("build candidate query: catalog manifest is empty")
 	}
 	assetHost := snapshot.AssetHost
 	if assetHost == "" {
 		assetHost = catalog.DefaultAssetHost
 	}
 	prefix := fmt.Sprintf("/release/%s/theme=%s/type=%s/", snapshot.Release, placesTheme, placesType)
-	assetURLs = make([]string, 0, len(snapshot.Manifest))
+	assets := make([]catalog.Asset, 0, len(snapshot.Manifest))
 	seen := make(map[string]struct{}, len(snapshot.Manifest))
 	for index, asset := range snapshot.Manifest {
 		parsed, err := url.Parse(asset.Href)
 		if err != nil {
-			return nil, 0, fmt.Errorf("validate manifest asset %d: %w", index, err)
+			return nil, fmt.Errorf("validate manifest asset %d: %w", index, err)
 		}
 		if parsed.Scheme != "https" || !strings.EqualFold(parsed.Host, assetHost) || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-			return nil, 0, fmt.Errorf("validate manifest asset %d: URL is not a trusted HTTPS asset", index)
+			return nil, fmt.Errorf("validate manifest asset %d: URL is not a trusted HTTPS asset", index)
 		}
 		assetName := path.Base(parsed.Path)
 		if path.Clean(parsed.Path) != parsed.Path || !strings.HasPrefix(parsed.Path, prefix) || !strings.HasPrefix(assetName, "part-"+asset.PartitionID+"-") || !strings.HasSuffix(assetName, assetPathSuffix) {
-			return nil, 0, fmt.Errorf("validate manifest asset %d: URL is outside the trusted places prefix", index)
+			return nil, fmt.Errorf("validate manifest asset %d: URL is outside the trusted places prefix", index)
 		}
 		if asset.PartitionID == "" || asset.SizeBytes <= 0 || asset.RowCount <= 0 || asset.RowGroupCount <= 0 {
-			return nil, 0, fmt.Errorf("validate manifest asset %d: metadata is invalid", index)
+			return nil, fmt.Errorf("validate manifest asset %d: metadata is invalid", index)
 		}
 		if _, ok := seen[asset.Href]; ok {
-			return nil, 0, fmt.Errorf("validate manifest asset %d: URL is repeated", index)
+			return nil, fmt.Errorf("validate manifest asset %d: URL is repeated", index)
 		}
 		seen[asset.Href] = struct{}{}
 		if bounds.IntersectsBBox(asset.BBox[0], asset.BBox[2], asset.BBox[1], asset.BBox[3]) {
-			assetURLs = append(assetURLs, asset.Href)
-			selectedBytes += asset.SizeBytes
+			assets = append(assets, asset)
 		}
 	}
-	return assetURLs, selectedBytes, nil
+	return assets, nil
 }
 
 func candidateProjectionSQL(columns []catalog.Column) string {

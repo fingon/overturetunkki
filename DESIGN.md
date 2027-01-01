@@ -44,12 +44,18 @@ It supports running without a cache mount on a writable root filesystem;
 the cache then lasts only as long as the container. Read-only root filesystems
 require a writable cache mount.
 The shared Go service handles catalog discovery, cache accounting, and work
-admission. A bounded scheduler runs each build in an independent in-process
-DuckDB database through `github.com/duckdb/duckdb-go/v2`, with one connection
-and a unique scratch directory. The HTTP executable owns its listener, signals,
+admission. A bounded scheduler runs builds on one shared in-process DuckDB
+instance through `github.com/duckdb/duckdb-go/v2`, with a fresh connection per
+build. DuckDB's external file cache then reuses footers and other source ranges
+across builds, within the memory limit. The instance opens on the first build;
+a catalog version change or a fatal/internal DuckDB error retires it, and it
+closes after its last build. Both instances exist while old builds finish.
+The HTTP executable owns its listener, signals,
 CLI configuration, and logging. There are no worker subprocesses or process-wide
 resource-limit changes. Native failures can affect the host; DuckDB memory
-settings are per database rather than a total process RSS limit. Cancellation
+settings are per instance rather than a total process RSS limit. Memory, thread,
+and spill limits are per-worker values multiplied by `worker_count`, so a heavy
+build can exhaust the budget of a concurrent one. Cancellation
 uses query contexts and has no process-kill fallback.
 
 ### Public Go API
@@ -366,15 +372,16 @@ center-to-vertex distance, one greatest boundary-edge distance, and a floating-
 point margin. The complete boundary includes vertices inserted at face
 crossings. Pole-crossing caps retain their latitude bounds and use a global
 longitude range; only a cap covering the globe uses a global envelope. The
-generated DuckDB predicate excludes NULL, non-finite, out-of-range, and
-reversed-latitude source bboxes. Tiles cover only the valid-bbox subset.
-Wrapped longitudes remain supported. There is no full-source fallback scan
-for malformed bboxes.
+generated DuckDB predicate excludes NULL, non-finite, out-of-range, reversed-
+latitude, and antimeridian-crossing (`xmin > xmax`) source bboxes. Tiles cover
+only the valid-bbox subset. Places are points, so their bboxes do not cross the
+antimeridian, and tiles beside it still contain points on their own side. There
+is no full-source fallback scan for malformed bboxes.
 
 The table-driven integration test compares selected IDs from pruned and
 unpruned DuckDB queries over 50,000 deterministic point bboxes plus centers and
 boundary vertices for ordinary, face-crossing, pentagon, polar, and antimeridian
-cells. It also covers wrapped bboxes and verifies NULL/malformed bbox exclusion.
+cells. It also verifies NULL, malformed, and wrapped bbox exclusion.
 The unpruned reference is restricted to valid bboxes. Run the performance
 comparison with:
 
@@ -415,10 +422,9 @@ Validate the complete pinned manifest, then select only places assets whose
 catalog bboxes intersect the requested square bounds. Selection retains
 boundary-touching and antimeridian intersections, and all assets for global
 bounds. Read the selected assets through DuckDB `httpfs`; retain projection
-and row-level bbox predicate pushdown. Split ordinary and wrapped-longitude
-valid bboxes into disjoint `UNION ALL` branches. This exposes ordinary overlap
-comparisons to Parquet row-group pruning without reading all source rows to
-find malformed bboxes. Apply one outer row limit across both branches. Bbox
+and row-level bbox predicate pushdown. One conjunction of overlap comparisons
+lets Parquet statistics prune row groups; matching wrapped bboxes would need a
+disjunction that reads `bbox` from many unrelated groups. Bbox
 eligibility is included in projection identity so tiles built with older
 fallback semantics cannot be served from cache under the new contract.
 Convert geometry to the pinned DuckDB geometry type and
@@ -460,8 +466,8 @@ insufficient.
 The primary early guard is `max_tile_rows + 1`. Reject before COPY if that
 extra row exists; the probe is not a complete tile and is never retained.
 COPY produces one complete file without modifying the host's resource limits.
-COPY spill is disabled, while candidate materialization uses the build's own
-memory/thread/spill settings. The completed file is independently validated for
+Materialization and COPY share the instance's memory/thread/spill settings;
+spill settings never change while builds run. The completed file is independently validated for
 GeoParquet metadata, footer, schema, row count, and SHA-256 digest.
 
 `max_tile_bytes` is a serving threshold, checked against actual completed file
@@ -501,6 +507,39 @@ manifest asset bytes, rows examined, S3 transfer, query latency, COPY latency,
 and whether rejection was caused by rows or compressed bytes. Neither the
 deterministic benchmark nor a live result promises constant-time rejection or
 constant S3 transfer.
+
+### Rejecting oversized squares cheaply
+
+Before an upstream square build, `internal/rowgroups` bounds the row count from
+Parquet footer statistics. Each row group's edges cover the minima and maxima of
+all four bbox columns. Groups strictly inside the square give a lower bound;
+groups that intersect it, or lack usable statistics, give an upper bound:
+
+- A lower bound above `max_tile_rows` rejects the square without reading rows.
+- An upper bound within `max_tile_rows` builds the square directly.
+- Otherwise a probe counts rows whose valid bbox lies strictly inside the square,
+  reading only `bbox` and stopping at `max_tile_rows + 1`. A fitting square then
+  builds on the same instance, which reuses the probed ranges.
+
+The candidate row limit remains authoritative for squares that pass. Reported
+row counts are lower bounds. H3 requests check every uncached source square this
+way before downloading the first one. Squares derived from cached sources skip
+the check.
+
+Footers are read through DuckDB, so a following scan reuses them. Statistics are
+stored as atomic JSON under `<cache_root>/rowgroups/`, survive restarts, and are
+dropped when the catalog version changes. Each partition is fetched once per
+version; failures are upstream errors and are not cached. Corrupt records are
+removed and refetched. Statistics whose row or group counts contradict the
+manifest are logged and treated as unknown, leaving the decision to the probe.
+
+Both bounds rely on upstream bboxes enclosing their geometry, as bbox pruning
+already does. Statistics cannot reveal rows with NaN or reversed bboxes, which
+tiles exclude, so such rows could overcount a footer-only rejection. Compressed
+size is not predicted: with default fields, 100,000 rows take about 5 MB, below
+the 8 MiB limit. The
+[live comparison](testdata/performance/2026-12-16.0-size-rejection/README.md)
+records transfer before and after.
 
 ## Disk LRU and concurrency
 

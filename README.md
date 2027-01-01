@@ -172,12 +172,13 @@ duplicate fields, invalid trusted hosts, nonpositive limits, unwritable cache
 directories, and `cache-max-bytes` below `max-tile-bytes`.
 
 Size resources together: `scratch-max-bytes / worker-count` must exceed
-`max-tile-bytes` to leave space for both output and worker spill; `worker-memory-bytes` applies to each
-DuckDB worker, while total process RSS also includes Go, DuckDB, extensions,
+`max-tile-bytes` to leave space for both output and worker spill; `worker-memory-bytes`, `worker-threads`, and the
+spill allowance are multiplied by `worker-count` and shared by all builds, while total process RSS also includes Go, DuckDB, extensions,
 HTTP buffers, and scratch. `cache-max-bytes` includes complete files and
 reservations, including old generations and pinned open readers. Set container
 memory, CPU, cache, and scratch limits in addition to these application
-limits. `max-tile-rows` is an early rejection bound; `max-tile-bytes` is the
+limits. `max-tile-rows` is an early rejection bound, usually decided from Parquet
+footer statistics or bounding boxes alone to limit upstream traffic; `max-tile-bytes` is the
 serving limit checked after COPY. Temporary output may exceed its reservation.
 A completed oversized file is validated and kept if it fits the cache; later
 requests return a size error without rebuilding it. Otherwise it is deleted

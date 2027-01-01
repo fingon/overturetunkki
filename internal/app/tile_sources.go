@@ -25,6 +25,18 @@ func (sources *tileSources) Close() error {
 	return errors.Join(closeErrors...)
 }
 
+// hasSource reports whether the square can be built without upstream access.
+func (provider *tileProvider) hasSource(key cache.Key, square tilequery.Square) (bool, error) {
+	sources, err := provider.openSources(key, []tilequery.Square{square})
+	if err == nil && len(sources.paths) == 0 {
+		sources, err = provider.cachedSources(key, square)
+	}
+	if err != nil {
+		return false, fmt.Errorf("find cached source square: %w", err)
+	}
+	return len(sources.paths) > 0, sources.Close()
+}
+
 func (provider *tileProvider) cachedSources(key cache.Key, square tilequery.Square) (tileSources, error) {
 	for square.Z > 0 {
 		square = square.Parent()

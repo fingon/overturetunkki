@@ -230,7 +230,7 @@ func (c *Cache) publish(key Key, stagingPath, currentCatalogVersion string, rese
 	}
 	lastAccess := time.Now()
 	metadata := sidecarMetadata{Key: key, SizeBytes: actualSize, Digest: actualDigest, LastAccessUnixNS: lastAccess.UnixNano()}
-	if err := writeJSONAtomic(sidecarPath, metadata); err != nil {
+	if err := WriteJSONAtomic(sidecarPath, metadata); err != nil {
 		removeErr := removeCachePath(finalPath)
 		if removeErr != nil {
 			return Entry{}, fmt.Errorf("write cache sidecar: %w; remove tile: %w", err, removeErr)
@@ -313,7 +313,7 @@ func (c *Cache) FlushRecency() error {
 			continue
 		}
 		metadata := sidecarMetadata{Key: entry.Key, SizeBytes: entry.SizeBytes, Digest: entry.Digest, LastAccessUnixNS: entry.LastAccess.UnixNano()}
-		if err := writeJSONAtomic(entry.SidecarPath, metadata); err != nil {
+		if err := WriteJSONAtomic(entry.SidecarPath, metadata); err != nil {
 			return fmt.Errorf("flush cache recency %q: %w", entry.Path, err)
 		}
 		entry.dirty = false
@@ -501,13 +501,14 @@ func (c *Cache) validateStagingPath(_ Key, stagingPath, digest string) error {
 
 func readSidecar(path string) (sidecarMetadata, error) {
 	var metadata sidecarMetadata
-	if err := readJSONBounded(path, &metadata); err != nil {
+	if err := ReadJSONBounded(path, &metadata); err != nil {
 		return sidecarMetadata{}, err
 	}
 	return metadata, nil
 }
 
-func readJSONBounded(path string, value any) error {
+// ReadJSONBounded decodes a small metadata file, rejecting oversized content.
+func ReadJSONBounded(path string, value any) error {
 	input, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("open metadata: %w", err)
@@ -529,7 +530,8 @@ func readJSONBounded(path string, value any) error {
 	return nil
 }
 
-func writeJSONAtomic(path string, value any) error {
+// WriteJSONAtomic durably replaces a metadata file in an existing directory.
+func WriteJSONAtomic(path string, value any) error {
 	encoded, err := json.Marshal(value)
 	if err != nil {
 		return fmt.Errorf("encode metadata: %w", err)
