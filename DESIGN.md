@@ -142,7 +142,10 @@ accepts only HTTPS links on the configured catalog host and AWS asset host,
 requires the published `theme=places/type=place` prefix, and ignores alternate
 providers. Response bodies are bounded; ETags and Last-Modified values are
 retained for conditional revalidation, and a `304` is accepted only when a
-cached body exists. Missing or incompatible collection metadata, selected
+cached body exists. Release-specific STAC documents permanently return `410`
+once their release has expired, so a `410` below the root drops the cached root
+validators and immediately restarts the check from an unconditional root fetch
+within the same refresh; a repeated `410` fails the check. Missing or incompatible collection metadata, selected
 columns, partition links, bounds, or asset identities fail the refresh without
 returning a prior snapshot.
 

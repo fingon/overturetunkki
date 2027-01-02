@@ -33,6 +33,9 @@ type catalogFixtureServer struct {
 	bodies                map[string][]byte
 	mutate                func(string, []byte) []byte
 	status                map[string]int
+	oneShotStatus         map[string]int
+	requests              map[string]int
+	unconditionalRequests map[string]int
 	delay                 time.Duration
 	conditionalRequestCnt int
 	sawIfModifiedSince    bool
@@ -42,9 +45,12 @@ type catalogFixtureServer struct {
 func newCatalogFixtureServer(t *testing.T) *catalogFixtureServer {
 	t.Helper()
 	fixture := &catalogFixtureServer{
-		bodies: make(map[string][]byte),
-		status: make(map[string]int),
-		t:      t,
+		bodies:                make(map[string][]byte),
+		status:                make(map[string]int),
+		oneShotStatus:         make(map[string]int),
+		requests:              make(map[string]int),
+		unconditionalRequests: make(map[string]int),
+		t:                     t,
 	}
 	fixture.bodies["/catalog.json"] = fixtureFile(t, "catalog.json")
 	fixture.bodies[fmt.Sprintf("/%s/catalog.json", fixtureRelease)] = fixtureFile(t, filepath.Join(fixtureRelease, "catalog.json"))
@@ -64,6 +70,14 @@ func (fixture *catalogFixtureServer) serveHTTP(responseWriter http.ResponseWrite
 	fixture.mu.Lock()
 	body, ok := fixture.bodies[request.URL.Path]
 	status := fixture.status[request.URL.Path]
+	if oneShot, found := fixture.oneShotStatus[request.URL.Path]; found {
+		status = oneShot
+		delete(fixture.oneShotStatus, request.URL.Path)
+	}
+	fixture.requests[request.URL.Path]++
+	if request.Header.Get("If-None-Match") == "" {
+		fixture.unconditionalRequests[request.URL.Path]++
+	}
 	delay := fixture.delay
 	mutate := fixture.mutate
 	fixture.mu.Unlock()
@@ -130,6 +144,18 @@ func (fixture *catalogFixtureServer) setStatus(path string, status int) {
 	fixture.mu.Lock()
 	defer fixture.mu.Unlock()
 	fixture.status[path] = status
+}
+
+func (fixture *catalogFixtureServer) setOneShotStatus(path string, status int) {
+	fixture.mu.Lock()
+	defer fixture.mu.Unlock()
+	fixture.oneShotStatus[path] = status
+}
+
+func (fixture *catalogFixtureServer) requestCounts(path string) (total, unconditional int) {
+	fixture.mu.Lock()
+	defer fixture.mu.Unlock()
+	return fixture.requests[path], fixture.unconditionalRequests[path]
 }
 
 func (fixture *catalogFixtureServer) setDelay(delay time.Duration) {
@@ -215,6 +241,50 @@ func TestRefreshFailsClosedAfterCatalogUnavailable(t *testing.T) {
 	assert.ErrorContains(t, err, "503")
 	assert.Equal(t, snapshot.Release, "")
 	assert.Equal(t, snapshot.CatalogVersion, "")
+}
+
+func TestRefreshRefetchesRootWhenVersionedDocumentIsGone(t *testing.T) {
+	const rootPath = "/catalog.json"
+	releasePath := "/" + fixtureRelease + "/catalog.json"
+	cases := []struct {
+		name       string
+		persistent bool
+		wantErr    string
+	}{
+		{name: "recovers"},
+		{name: "persistent", persistent: true, wantErr: "410"},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newCatalogFixtureServer(t)
+			manager, err := New(fixture.options())
+			assert.NilError(t, err)
+			if err != nil {
+				return
+			}
+			_, err = manager.Refresh(context.Background())
+			assert.NilError(t, err)
+
+			if test.persistent {
+				fixture.setStatus(releasePath, http.StatusGone)
+			} else {
+				fixture.setOneShotStatus(releasePath, http.StatusGone)
+			}
+			snapshot, err := manager.Refresh(context.Background())
+			if test.wantErr != "" {
+				assert.ErrorContains(t, err, test.wantErr)
+				assert.Equal(t, snapshot.CatalogVersion, "")
+			} else {
+				assert.NilError(t, err)
+				assert.Equal(t, snapshot.Release, fixtureRelease)
+			}
+			rootTotal, rootUnconditional := fixture.requestCounts(rootPath)
+			assert.Equal(t, rootTotal, 3)
+			assert.Equal(t, rootUnconditional, 2)
+			releaseTotal, _ := fixture.requestCounts(releasePath)
+			assert.Equal(t, releaseTotal, 3)
+		})
+	}
 }
 
 func TestRefreshRejectsMalformedCatalogDocuments(t *testing.T) {

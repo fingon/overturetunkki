@@ -241,10 +241,33 @@ func (m *Manager) refreshWithObservation(ctx context.Context, onObserved func(Ob
 		return Snapshot{}, fmt.Errorf("catalog refresh serialization: %w", refreshContext.Err())
 	}
 	snapshot, err := m.refresh(refreshContext, onObserved)
+	if goneURL, ok := m.goneVersionedDocument(err); ok {
+		slog.Info("catalog version document is gone; refetching root catalog", "url", goneURL, "error", err)
+		m.forgetResponses(m.rootURL.String(), goneURL)
+		snapshot, err = m.refresh(refreshContext, onObserved)
+	}
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("refresh catalog: %w", err)
 	}
 	return snapshot, nil
+}
+
+// goneVersionedDocument reports a 410 for a release-specific document, which
+// means the release the root catalog pointed to has expired.
+func (m *Manager) goneVersionedDocument(err error) (string, bool) {
+	upstreamErr, ok := errors.AsType[*UpstreamError](err)
+	if !ok || upstreamErr.StatusCode != http.StatusGone || upstreamErr.URL == m.rootURL.String() {
+		return "", false
+	}
+	return upstreamErr.URL, true
+}
+
+func (m *Manager) forgetResponses(keys ...string) {
+	m.responsesMu.Lock()
+	defer m.responsesMu.Unlock()
+	for _, key := range keys {
+		delete(m.responses, key)
+	}
 }
 
 func (m *Manager) refresh(ctx context.Context, onObserved func(Observation)) (Snapshot, error) {
