@@ -65,6 +65,10 @@ type Options struct {
 	// FooterReader enables validating a release from its asset listing and
 	// Parquet footers when its STAC documents are gone.
 	FooterReader FooterReader
+	// FallbackCacheDirectory persists the latest fallback validation across
+	// restarts; empty keeps it in memory only.
+	FallbackCacheDirectory string
+	Now                    func() time.Time
 }
 
 type Manager struct {
@@ -73,6 +77,7 @@ type Manager struct {
 	client      *http.Client
 	assetClient *http.Client
 	footers     footerCache
+	fallback    fallbackState
 	refreshGate chan struct{}
 	responsesMu sync.Mutex
 	responses   map[string]cachedResponse
@@ -92,6 +97,9 @@ type Snapshot struct {
 	AssetHost      string
 	Manifest       []Asset
 	Schema         Schema
+	// RenewAt, when set, is when a requested check should renew a fallback
+	// validation reused from cache, before the ordinary poll interval.
+	RenewAt time.Time
 }
 
 type Asset struct {
@@ -308,13 +316,19 @@ func (m *Manager) refresh(ctx context.Context, onObserved func(Observation), all
 		onObserved(Observation{Release: root.Latest})
 	}
 	manifest, schema, err := m.stacManifest(ctx, root)
+	var renewAt time.Time
 	if _, gone := m.goneVersionedDocument(err); gone && allowFallback && m.options.FooterReader != nil {
-		manifest, schema, err = m.snapshotFromAssets(ctx, root.Latest, err)
+		manifest, schema, renewAt, err = m.fallbackManifest(ctx, root.Latest, err)
 	}
 	if err != nil {
 		return Snapshot{}, err
 	}
-	return m.snapshot(root.Latest, manifest, schema, onObserved)
+	snapshot, err := m.snapshot(root.Latest, manifest, schema, onObserved)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	snapshot.RenewAt = renewAt
+	return snapshot, nil
 }
 
 func (m *Manager) stacManifest(ctx context.Context, root rootCatalog) ([]Asset, Schema, error) {
@@ -763,6 +777,9 @@ func closeResponse(response *http.Response) error {
 func withDefaults(options Options) Options {
 	if options.CatalogURL == "" {
 		options.CatalogURL = DefaultCatalogURL
+	}
+	if options.Now == nil {
+		options.Now = time.Now
 	}
 	if options.CatalogHost == "" {
 		options.CatalogHost = DefaultCatalogHost

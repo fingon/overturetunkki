@@ -22,6 +22,7 @@ type observerChecker struct {
 	mu      sync.Mutex
 	steps   []observerCheckStep
 	calls   int
+	idle    []bool
 	started chan int
 }
 
@@ -37,6 +38,7 @@ func (checker *observerChecker) runStep(ctx context.Context, onObserved func(Obs
 	checker.mu.Lock()
 	index := checker.calls
 	checker.calls++
+	checker.idle = append(checker.idle, isIdleCheck(ctx))
 	step := checker.steps[len(checker.steps)-1]
 	if index < len(checker.steps) {
 		step = checker.steps[index]
@@ -518,4 +520,78 @@ func TestObserverCloseCancelsDetachedCheck(t *testing.T) {
 	_, err = observer.Refresh(t.Context())
 	assert.Assert(t, errors.Is(err, ErrCatalogUnavailable))
 	assert.Assert(t, !observer.Ready())
+}
+
+func (checker *observerChecker) idleChecks() []bool {
+	checker.mu.Lock()
+	defer checker.mu.Unlock()
+	return append([]bool(nil), checker.idle...)
+}
+
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (clock *testClock) Now() time.Time {
+	clock.mu.Lock()
+	defer clock.mu.Unlock()
+	return clock.now
+}
+
+func (clock *testClock) Advance(duration time.Duration) {
+	clock.mu.Lock()
+	defer clock.mu.Unlock()
+	clock.now = clock.now.Add(duration)
+}
+
+func waitForObserverSuccesses(t *testing.T, observer *Observer, want uint64) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for observer.State().RefreshSuccesses < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("observer did not reach %d successful checks", want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestObserverRenewsOnDemandAndMarksIdleChecks(t *testing.T) {
+	clock := &testClock{now: time.Unix(1_800_000_000, 0)}
+	start := clock.Now()
+	renewing := observerTestSnapshot("old")
+	renewing.RenewAt = start.Add(time.Hour)
+	checker := &observerChecker{steps: []observerCheckStep{{snapshot: renewing}, {snapshot: observerTestSnapshot("old")}}}
+	pollInterval := 24 * time.Hour
+	observer, err := NewObserver(checker, ObserverOptions{PollInterval: pollInterval, StaleGrace: pollInterval, Now: clock.Now})
+	assert.NilError(t, err)
+	if err != nil {
+		return
+	}
+	ctx := context.Background()
+
+	_, err = observer.refresh(ctx, false)
+	assert.NilError(t, err)
+	clock.Advance(2 * time.Hour)
+	_, err = observer.refresh(ctx, false)
+	assert.NilError(t, err)
+	assert.Equal(t, checker.callCount(), 1, "background polling must not renew early")
+
+	snapshot, err := observer.Refresh(ctx)
+	assert.NilError(t, err)
+	assert.Equal(t, snapshot.RenewAt, renewing.RenewAt, "a request keeps using the current snapshot during renewal")
+	waitForObserverSuccesses(t, observer, 2)
+	_, err = observer.Refresh(ctx)
+	assert.NilError(t, err)
+	assert.Equal(t, checker.callCount(), 2, "renewed snapshot without RenewAt waits for the poll interval")
+
+	clock.Advance(pollInterval)
+	_, err = observer.refresh(ctx, false)
+	assert.NilError(t, err)
+	waitForObserverSuccesses(t, observer, 3)
+	clock.Advance(pollInterval)
+	_, err = observer.refresh(ctx, false)
+	assert.NilError(t, err)
+	waitForObserverSuccesses(t, observer, 4)
+	assert.DeepEqual(t, checker.idleChecks(), []bool{true, false, false, true})
 }

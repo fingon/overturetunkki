@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"gotest.tools/v3/assert"
 )
@@ -141,5 +143,91 @@ func TestRefreshFallsBackToAssetsWhenReleaseIsGone(t *testing.T) {
 			assert.Equal(t, again.CatalogVersion, snapshot.CatalogVersion)
 			assert.Equal(t, reader.totalCalls(), 2)
 		})
+	}
+}
+
+func TestFallbackValidationIsCachedAndRenewedOnDemand(t *testing.T) {
+	prefix := strings.TrimPrefix(placesAssetPrefix(fixtureRelease), "/")
+	fixture := newCatalogFixtureServer(t)
+	fixture.mu.Lock()
+	fixture.bodies["/"] = listingXML(prefix+"part-00000-a-c000.zstd.parquet", prefix+"part-00001-b-c000.zstd.parquet")
+	fixture.mu.Unlock()
+	fixture.setStatus("/"+fixtureRelease+"/catalog.json", http.StatusGone)
+	clock := &testClock{now: time.Unix(1_800_000_000, 0)}
+	directory := t.TempDir()
+	newManager := func() *Manager {
+		options := fixture.options()
+		options.AssetHost = options.CatalogHost
+		options.FooterReader = &fakeFooterReader{calls: make(map[string]int), columns: fixtureColumns(t)}
+		options.FallbackCacheDirectory = directory
+		options.Now = clock.Now
+		manager, err := New(options)
+		assert.NilError(t, err)
+		return manager
+	}
+	manager := newManager()
+	idle := withIdleCheck(context.Background())
+	demanded := context.Background()
+	listings := func() int {
+		total, _ := fixture.requestCounts("/")
+		return total
+	}
+	var validatedAt, failedAt time.Time
+
+	steps := []struct {
+		name         string
+		advance      time.Duration
+		ctx          context.Context
+		restart      bool
+		listingFails bool
+		corrupt      bool
+		wantListings int
+		revalidated  bool
+		// retrying expects the renewal time of the last failed renewal
+		// instead of that of the last validation.
+		retrying bool
+	}{
+		{name: "cold validation", ctx: idle, wantListings: 1, revalidated: true},
+		{name: "fresh on demand", advance: 23 * time.Hour, ctx: demanded, wantListings: 1},
+		{name: "stale while idle", advance: 2 * time.Hour, ctx: idle, wantListings: 1},
+		{name: "restart reuses disk", restart: true, ctx: idle, wantListings: 1},
+		{name: "failed renewal keeps cache", ctx: demanded, listingFails: true, wantListings: 2, retrying: true},
+		{name: "retry spaced after failure", advance: time.Minute, ctx: demanded, wantListings: 2, retrying: true},
+		{name: "renewal after retry delay", advance: fallbackRenewRetry, ctx: demanded, wantListings: 3, revalidated: true},
+		{name: "expired while idle", advance: fallbackExpiry, ctx: idle, wantListings: 4, revalidated: true},
+		{name: "corrupt record", restart: true, corrupt: true, ctx: idle, wantListings: 5, revalidated: true},
+	}
+	var catalogVersion string
+	for _, step := range steps {
+		clock.Advance(step.advance)
+		if step.corrupt {
+			assert.NilError(t, os.WriteFile(filepath.Join(directory, fallbackRecordFile), []byte("{"), 0o600))
+		}
+		if step.restart {
+			manager = newManager()
+		}
+		status := 0
+		if step.listingFails {
+			status = http.StatusServiceUnavailable
+		}
+		fixture.setStatus("/", status)
+		snapshot, err := manager.Refresh(step.ctx)
+		assert.NilError(t, err, step.name)
+		if step.revalidated {
+			validatedAt = clock.Now()
+		}
+		if step.listingFails {
+			failedAt = clock.Now()
+		}
+		assert.Equal(t, listings(), step.wantListings, step.name)
+		if catalogVersion == "" {
+			catalogVersion = snapshot.CatalogVersion
+		}
+		assert.Equal(t, snapshot.CatalogVersion, catalogVersion, step.name)
+		wantRenewAt := validatedAt.Add(fallbackRenewAfter)
+		if step.retrying {
+			wantRenewAt = failedAt.Add(fallbackRenewRetry)
+		}
+		assert.Equal(t, snapshot.RenewAt, wantRenewAt, step.name)
 	}
 }

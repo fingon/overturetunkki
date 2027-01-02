@@ -70,8 +70,10 @@ type observerState struct {
 	identity            Observation
 	pending             Observation
 	lastError           error
-	activeContext       context.Context
-	cancelActive        context.CancelFunc
+	// demanded records a request since the last check started.
+	demanded      bool
+	activeContext context.Context
+	cancelActive  context.CancelFunc
 }
 
 type observationCall struct {
@@ -116,7 +118,13 @@ func NewObserver(checker Checker, options ObserverOptions) (*Observer, error) {
 	}, nil
 }
 
+// Refresh returns the current snapshot for a request, starting a check when
+// the snapshot is due for renewal.
 func (o *Observer) Refresh(ctx context.Context) (Snapshot, error) {
+	return o.refresh(ctx, true)
+}
+
+func (o *Observer) refresh(ctx context.Context, demand bool) (Snapshot, error) {
 	if o == nil {
 		return Snapshot{}, errors.New("catalog observer is nil")
 	}
@@ -134,17 +142,25 @@ func (o *Observer) Refresh(ctx context.Context) (Snapshot, error) {
 	}
 	now := o.now()
 	o.expireLocked(now)
-	if o.state.ready && now.Before(o.state.lastSuccess.Add(o.pollInterval)) {
+	if demand {
+		o.state.demanded = true
+	}
+	renewDue := demand && o.renewDueLocked(now)
+	if o.state.ready && now.Before(o.state.lastSuccess.Add(o.pollInterval)) && !renewDue {
 		snapshot := cloneSnapshot(o.state.snapshot)
 		o.mu.Unlock()
 		return snapshot, nil
 	}
 	call := o.inFlight
-	if call == nil && !now.Before(o.state.nextCheck) {
+	if call == nil && (!now.Before(o.state.nextCheck) || renewDue) {
 		call = &observationCall{done: make(chan struct{})}
 		o.inFlight = call
 		o.state.pending = Observation{}
 		checkContext, cancel := detachedCheckContext(ctx)
+		if !o.state.demanded {
+			checkContext = withIdleCheck(checkContext)
+		}
+		o.state.demanded = false
 		call.cancel = cancel
 		go o.runCheck(checkContext, call, cancel)
 	}
@@ -195,7 +211,7 @@ func (o *Observer) Run(ctx context.Context) error {
 	}()
 
 	for {
-		if _, err := o.Refresh(ctx); err != nil && ctx.Err() == nil {
+		if _, err := o.refresh(ctx, false); err != nil && ctx.Err() == nil {
 			slog.Debug("catalog remains unavailable", "error", err)
 		}
 		o.mu.Lock()
@@ -228,6 +244,13 @@ func (o *Observer) Run(ctx context.Context) error {
 		}
 		timer.Stop()
 	}
+}
+
+// renewDueLocked reports a successful snapshot whose checker asked for an
+// earlier renewal than the poll interval; failures use the retry cooldown.
+func (o *Observer) renewDueLocked(now time.Time) bool {
+	renewAt := o.state.snapshot.RenewAt
+	return o.state.ready && o.state.consecutiveFailures == 0 && !renewAt.IsZero() && !now.Before(renewAt)
 }
 
 func (o *Observer) expireLocked(now time.Time) {

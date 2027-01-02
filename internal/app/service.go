@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"sync"
 
 	"github.com/fingon/overturetunkki/internal/cache"
@@ -14,6 +15,8 @@ import (
 	"github.com/fingon/overturetunkki/internal/tilequery"
 	"github.com/fingon/overturetunkki/internal/worker"
 )
+
+const catalogCacheDirectory = "catalog"
 
 var (
 	ErrClosed         = errors.New("tile service is closed")
@@ -87,6 +90,8 @@ func open(ctx context.Context, cfg config.Config, prepare func(context.Context, 
 		Fields:       cfg.Fields,
 		Timeout:      cfg.CatalogTimeout,
 		FooterReader: footers,
+		// The tile cache lock, taken below before any check runs, guards it.
+		FallbackCacheDirectory: filepath.Join(cfg.CacheDir, catalogCacheDirectory),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create catalog manager: %w", err)

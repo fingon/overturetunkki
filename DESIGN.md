@@ -161,7 +161,22 @@ counts, row-group counts, bbox statistics, top-level columns, and GeoParquet
 `geo` metadata from each Parquet footer through the tile DuckDB pool. All
 footers must agree on schema, and the same schema and bounds checks apply as
 for STAC metadata. Footers of unchanged assets are kept in memory, also across
-failed attempts, so renewals only list the bucket. The catalog version of a
+failed attempts, so renewals only list the bucket.
+
+A fallback validation is reused for up to 36 hours instead of listing the bucket
+on every check. The latest one is kept in memory and as atomic JSON at
+`<cache_root>/catalog/fallback.json`, so a restart within that window becomes
+ready without touching the asset host; a persisted record is revalidated
+against the current release, asset host, and selected fields on load and
+removed when unusable or expired. After 24 hours the validation is renewed only
+under demand: a request whose snapshot is past that point starts a background
+check while still using the current generation, and a scheduled check renews
+only if some request arrived since the previous check. Idle scheduled checks
+reuse the cached validation until it expires, after which a fresh fallback
+validation is required as on a cold start. A failed renewal keeps the cached
+validation and delays the next renewal attempt by an hour. The observer learns
+the renewal time from `Snapshot.RenewAt`, which is zero for STAC snapshots.
+The catalog version of a
 fallback snapshot differs from that of the same release read from STAC, which
 is treated as an ordinary manifest change. `stac.overturemaps.org/latest.ddb`
 was considered and not used: it holds only per-type glob views, no per-file
@@ -200,7 +215,8 @@ Failed checks retry with exponential backoff starting at one minute, with up to
 the cap. All requests share the retry cooldown, including startup failures;
 success resets the backoff. Zero stale grace requires successful renewal at
 expiry. Negative grace and overflowing freshness-plus-grace durations are
-rejected. Freshness and retry state are per process and are not persisted.
+rejected. Freshness and retry state are per process and are not persisted;
+only a fallback validation survives restarts, as described above.
 
 A catalog manager serializes observations and publishes a generation atomically.
 Once it observes a different advertised release or manifest, fence the old
