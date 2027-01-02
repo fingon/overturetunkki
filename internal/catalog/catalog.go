@@ -46,6 +46,8 @@ const (
 	stacPlaceType         = DefaultCollectionID
 	stacPartitionGlobTail = "*.parquet"
 	stacAssetPathSuffix   = ".zstd.parquet"
+	httpsScheme           = "https"
+	supportedGeoParquet   = "1.1.0"
 )
 
 type Options struct {
@@ -60,12 +62,17 @@ type Options struct {
 	Timeout          time.Duration
 	MaxResponseBytes int64
 	Client           *http.Client
+	// FooterReader enables validating a release from its asset listing and
+	// Parquet footers when its STAC documents are gone.
+	FooterReader FooterReader
 }
 
 type Manager struct {
 	options     Options
 	rootURL     *url.URL
 	client      *http.Client
+	assetClient *http.Client
+	footers     footerCache
 	refreshGate chan struct{}
 	responsesMu sync.Mutex
 	responses   map[string]cachedResponse
@@ -208,10 +215,22 @@ func New(options Options) (*Manager, error) {
 		}
 		return nil
 	}
+	assetClientCopy := clientCopy
+	assetClient := &assetClientCopy
+	assetClient.CheckRedirect = func(request *http.Request, via []*http.Request) error {
+		if err := validateTrustedURL(&url.URL{Scheme: request.URL.Scheme, Host: request.URL.Host}, options.AssetHost, true); err != nil {
+			return fmt.Errorf("reject asset listing redirect: %w", err)
+		}
+		if existingRedirect != nil {
+			return existingRedirect(request, via)
+		}
+		return nil
+	}
 	return &Manager{
 		options:     options,
 		rootURL:     rootURL,
 		client:      client,
+		assetClient: assetClient,
 		refreshGate: newRefreshGate(),
 		responses:   make(map[string]cachedResponse),
 	}, nil
@@ -240,11 +259,11 @@ func (m *Manager) refreshWithObservation(ctx context.Context, onObserved func(Ob
 	case <-refreshContext.Done():
 		return Snapshot{}, fmt.Errorf("catalog refresh serialization: %w", refreshContext.Err())
 	}
-	snapshot, err := m.refresh(refreshContext, onObserved)
+	snapshot, err := m.refresh(refreshContext, onObserved, false)
 	if goneURL, ok := m.goneVersionedDocument(err); ok {
 		slog.Info("catalog version document is gone; refetching root catalog", "url", goneURL, "error", err)
 		m.forgetResponses(m.rootURL.String(), goneURL)
-		snapshot, err = m.refresh(refreshContext, onObserved)
+		snapshot, err = m.refresh(refreshContext, onObserved, true)
 	}
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("refresh catalog: %w", err)
@@ -270,7 +289,7 @@ func (m *Manager) forgetResponses(keys ...string) {
 	}
 }
 
-func (m *Manager) refresh(ctx context.Context, onObserved func(Observation)) (Snapshot, error) {
+func (m *Manager) refresh(ctx context.Context, onObserved func(Observation), allowFallback bool) (Snapshot, error) {
 	rootBytes, err := m.fetchJSON(ctx, m.rootURL)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("fetch root catalog: %w", err)
@@ -288,56 +307,71 @@ func (m *Manager) refresh(ctx context.Context, onObserved func(Observation)) (Sn
 	if onObserved != nil {
 		onObserved(Observation{Release: root.Latest})
 	}
-	releaseURL, err := m.findReleaseURL(root.Links, root.Latest)
+	manifest, schema, err := m.stacManifest(ctx, root)
+	if _, gone := m.goneVersionedDocument(err); gone && allowFallback && m.options.FooterReader != nil {
+		manifest, schema, err = m.snapshotFromAssets(ctx, root.Latest, err)
+	}
 	if err != nil {
 		return Snapshot{}, err
+	}
+	return m.snapshot(root.Latest, manifest, schema, onObserved)
+}
+
+func (m *Manager) stacManifest(ctx context.Context, root rootCatalog) ([]Asset, Schema, error) {
+	releaseURL, err := m.findReleaseURL(root.Links, root.Latest)
+	if err != nil {
+		return nil, Schema{}, err
 	}
 	releaseBytes, err := m.fetchJSON(ctx, releaseURL)
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("fetch release catalog: %w", err)
+		return nil, Schema{}, fmt.Errorf("fetch release catalog: %w", err)
 	}
 	var release releaseCatalog
 	if err := json.Unmarshal(releaseBytes, &release); err != nil {
-		return Snapshot{}, fmt.Errorf("decode release catalog: %w", err)
+		return nil, Schema{}, fmt.Errorf("decode release catalog: %w", err)
 	}
 	if release.Type != stacCatalogType || release.ID != root.Latest || (release.ReleaseVersion != "" && release.ReleaseVersion != root.Latest) {
-		return Snapshot{}, fmt.Errorf("release catalog does not match latest release %q", root.Latest)
+		return nil, Schema{}, fmt.Errorf("release catalog does not match latest release %q", root.Latest)
 	}
 	placesURL, err := m.findNamedLink(release.Links, stacChildRel, stacPlacesID, releaseURL)
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("resolve places catalog: %w", err)
+		return nil, Schema{}, fmt.Errorf("resolve places catalog: %w", err)
 	}
 	placesBytes, err := m.fetchJSON(ctx, placesURL)
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("fetch places catalog: %w", err)
+		return nil, Schema{}, fmt.Errorf("fetch places catalog: %w", err)
 	}
 	var places placesCatalog
 	if err := json.Unmarshal(placesBytes, &places); err != nil {
-		return Snapshot{}, fmt.Errorf("decode places catalog: %w", err)
+		return nil, Schema{}, fmt.Errorf("decode places catalog: %w", err)
 	}
 	if places.Type != stacCatalogType || places.ID != stacPlacesID {
-		return Snapshot{}, errors.New("places catalog has invalid identity")
+		return nil, Schema{}, errors.New("places catalog has invalid identity")
 	}
 	collectionURL, err := m.findNamedLink(places.Links, stacChildRel, m.options.CollectionID, placesURL)
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("resolve collection: %w", err)
+		return nil, Schema{}, fmt.Errorf("resolve collection: %w", err)
 	}
 	collectionBytes, err := m.fetchJSON(ctx, collectionURL)
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("fetch collection: %w", err)
+		return nil, Schema{}, fmt.Errorf("fetch collection: %w", err)
 	}
 	var collection collectionDocument
 	if err := json.Unmarshal(collectionBytes, &collection); err != nil {
-		return Snapshot{}, fmt.Errorf("decode collection: %w", err)
+		return nil, Schema{}, fmt.Errorf("decode collection: %w", err)
 	}
 	schema, itemLinks, err := m.validateCollection(collection, collectionURL, root.Latest)
 	if err != nil {
-		return Snapshot{}, err
+		return nil, Schema{}, err
 	}
 	manifest, err := m.fetchManifest(ctx, collectionURL, itemLinks, root.Latest)
 	if err != nil {
-		return Snapshot{}, err
+		return nil, Schema{}, err
 	}
+	return manifest, schema, nil
+}
+
+func (m *Manager) snapshot(release string, manifest []Asset, schema Schema, onObserved func(Observation)) (Snapshot, error) {
 	versionInput := map[string]any{
 		"asset_selection": map[string]string{
 			"provider":       m.options.AssetProvider,
@@ -346,23 +380,23 @@ func (m *Manager) refresh(ctx context.Context, onObserved func(Observation)) (Sn
 		},
 		"collection_id": m.options.CollectionID,
 		"manifest":      manifest,
-		"release":       root.Latest,
+		"release":       release,
 		"schema":        schema,
 	}
 	catalogVersionHash, _, err := canonicalSHA256(versionInput)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("hash catalog manifest: %w", err)
 	}
-	catalogVersion := root.Latest + "+" + catalogVersionHash
+	catalogVersion := release + "+" + catalogVersionHash
 	if onObserved != nil {
-		onObserved(Observation{Release: root.Latest, CatalogVersion: catalogVersion})
+		onObserved(Observation{Release: release, CatalogVersion: catalogVersion})
 	}
 	projectionID, err := projectionID(m.options.Fields, schema)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("hash projection: %w", err)
 	}
 	return Snapshot{
-		Release:        root.Latest,
+		Release:        release,
 		CatalogVersion: catalogVersion,
 		ProjectionID:   projectionID,
 		CollectionID:   m.options.CollectionID,
@@ -423,12 +457,6 @@ func (m *Manager) validateCollection(collection collectionDocument, collectionUR
 	if collection.Type != stacCollectionType || collection.ID != m.options.CollectionID {
 		return Schema{}, nil, errors.New("collection has invalid identity")
 	}
-	if collection.GeoParquetVersion != "1.1.0" {
-		return Schema{}, nil, fmt.Errorf("collection GeoParquet version %q is unsupported", collection.GeoParquetVersion)
-	}
-	if collection.PrimaryGeometry != stacPrimaryGeometry {
-		return Schema{}, nil, fmt.Errorf("collection primary geometry %q is unsupported", collection.PrimaryGeometry)
-	}
 	if collection.PartitionScheme != "hive" || collection.PartitionFileCount <= 0 || collection.PartitionGlob == "" {
 		return Schema{}, nil, errors.New("collection partition metadata is invalid")
 	}
@@ -443,25 +471,9 @@ func (m *Manager) validateCollection(collection collectionDocument, collectionUR
 	if !strings.HasPrefix(globURL.Path, prefix) || !strings.HasSuffix(globURL.Path, stacPartitionGlobTail) || path.Clean(globURL.Path) != globURL.Path {
 		return Schema{}, nil, errors.New("partition glob is outside the trusted places asset prefix")
 	}
-	columns := make([]Column, 0, len(collection.TableColumns))
-	seen := make(map[string]struct{}, len(collection.TableColumns))
-	for _, column := range collection.TableColumns {
-		if !isIdentifier(column.Name) {
-			return Schema{}, nil, fmt.Errorf("collection has invalid column name %q", column.Name)
-		}
-		if _, ok := seen[column.Name]; ok {
-			return Schema{}, nil, fmt.Errorf("collection repeats column %q", column.Name)
-		}
-		seen[column.Name] = struct{}{}
-		columns = append(columns, Column(column))
-	}
-	for _, field := range m.options.Fields {
-		if _, ok := seen[field]; !ok {
-			return Schema{}, nil, fmt.Errorf("collection does not contain selected field %q", field)
-		}
-	}
-	if len(columns) == 0 {
-		return Schema{}, nil, errors.New("collection schema has no columns")
+	schema, err := m.validateSchema(collection)
+	if err != nil {
+		return Schema{}, nil, err
 	}
 	itemLinks := make([]stacLink, 0, len(collection.Links))
 	seenItems := make(map[string]struct{})
@@ -482,7 +494,37 @@ func (m *Manager) validateCollection(collection collectionDocument, collectionUR
 	if len(itemLinks) != collection.PartitionFileCount {
 		return Schema{}, nil, fmt.Errorf("collection has %d item links, want %d", len(itemLinks), collection.PartitionFileCount)
 	}
-	return Schema{Columns: columns, GeoParquetVersion: collection.GeoParquetVersion, PrimaryGeometry: collection.PrimaryGeometry}, itemLinks, nil
+	return schema, itemLinks, nil
+}
+
+func (m *Manager) validateSchema(collection collectionDocument) (Schema, error) {
+	if collection.GeoParquetVersion != supportedGeoParquet {
+		return Schema{}, fmt.Errorf("collection GeoParquet version %q is unsupported", collection.GeoParquetVersion)
+	}
+	if collection.PrimaryGeometry != stacPrimaryGeometry {
+		return Schema{}, fmt.Errorf("collection primary geometry %q is unsupported", collection.PrimaryGeometry)
+	}
+	columns := make([]Column, 0, len(collection.TableColumns))
+	seen := make(map[string]struct{}, len(collection.TableColumns))
+	for _, column := range collection.TableColumns {
+		if !isIdentifier(column.Name) {
+			return Schema{}, fmt.Errorf("collection has invalid column name %q", column.Name)
+		}
+		if _, ok := seen[column.Name]; ok {
+			return Schema{}, fmt.Errorf("collection repeats column %q", column.Name)
+		}
+		seen[column.Name] = struct{}{}
+		columns = append(columns, Column(column))
+	}
+	for _, field := range m.options.Fields {
+		if _, ok := seen[field]; !ok {
+			return Schema{}, fmt.Errorf("collection does not contain selected field %q", field)
+		}
+	}
+	if len(columns) == 0 {
+		return Schema{}, errors.New("collection schema has no columns")
+	}
+	return Schema{Columns: columns, GeoParquetVersion: collection.GeoParquetVersion, PrimaryGeometry: collection.PrimaryGeometry}, nil
 }
 
 func (m *Manager) fetchManifest(ctx context.Context, collectionURL *url.URL, itemLinks []stacLink, release string) ([]Asset, error) {
@@ -767,7 +809,7 @@ func validateTrustedURL(target *url.URL, trustedHost string, requireHTTPS bool) 
 	if target == nil || target.Host == "" {
 		return errors.New("URL has no host")
 	}
-	if requireHTTPS && target.Scheme != "https" {
+	if requireHTTPS && target.Scheme != httpsScheme {
 		return fmt.Errorf("URL scheme %q is not HTTPS", target.Scheme)
 	}
 	if !strings.EqualFold(target.Host, trustedHost) {

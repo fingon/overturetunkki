@@ -145,9 +145,29 @@ retained for conditional revalidation, and a `304` is accepted only when a
 cached body exists. Release-specific STAC documents permanently return `410`
 once their release has expired, so a `410` below the root drops the cached root
 validators and immediately restarts the check from an unconditional root fetch
-within the same refresh; a repeated `410` fails the check. Missing or incompatible collection metadata, selected
+within the same refresh. Missing or incompatible collection metadata, selected
 columns, partition links, bounds, or asset identities fail the refresh without
 returning a prior snapshot.
+
+Since January 2027 every release-specific STAC document answers `410` while
+the root still advertises the release and its assets still exist
+([OvertureMaps/stac#298](https://github.com/OvertureMaps/stac/issues/298)).
+When the `410` persists after the root refetch, the service validates the
+root's latest release from its assets instead: it lists the trusted
+`release/<release>/theme=places/type=place/` prefix on the asset host (S3
+ListObjectsV2 over HTTPS, paginated), takes partition IDs from
+`part-<id>-…zstd.parquet` names and sizes from the listing, and reads row
+counts, row-group counts, bbox statistics, top-level columns, and GeoParquet
+`geo` metadata from each Parquet footer through the tile DuckDB pool. All
+footers must agree on schema, and the same schema and bounds checks apply as
+for STAC metadata. Footers of unchanged assets are kept in memory, also across
+failed attempts, so renewals only list the bucket. The catalog version of a
+fallback snapshot differs from that of the same release read from STAC, which
+is treated as an ordinary manifest change. `stac.overturemaps.org/latest.ddb`
+was considered and not used: it holds only per-type glob views, no per-file
+metadata, and adds nothing to the root's latest pointer. Without a footer
+reader (library use of `internal/catalog` alone) a repeated `410` fails the
+check.
 
 Catalog and projection identities use compact canonical JSON with sorted object
 keys, contract-ordered arrays, and a trailing LF before SHA-256 hashing. The
@@ -714,7 +734,7 @@ These defaults are starting points to validate with representative POIs.
 | `--asset-host` | `overturemaps-us-west-2.s3.us-west-2.amazonaws.com` | Exact trusted places asset host, including an optional test port. |
 | `--catalog-poll-interval` | `24h` | Shared catalog freshness and background renewal interval. |
 | `--catalog-stale-grace` | `24h` | Additional serving time during transient catalog failures; zero disables grace. |
-| `--catalog-timeout` | `10s` | Deadline for a complete freshness check. |
+| `--catalog-timeout` | `30s` | Deadline for a complete freshness check, including a cold asset-footer fallback. |
 | `--fields` | `id,geometry,names,basic_category` | Output projection. |
 | `--max-tile-bytes` | `8388608` | Maximum complete zstd Parquet size, 8 MiB. |
 | `--max-tile-rows` | `100000` | Additional early rejection threshold. |

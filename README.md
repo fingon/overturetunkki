@@ -149,7 +149,7 @@ The HTTP executable uses the same in-process tile engine as the Go API.
 | `--asset-host` | `OVERTURE_ASSET_HOST` | `overturemaps-us-west-2.s3.us-west-2.amazonaws.com` |
 | `--catalog-poll-interval` | `OVERTURE_CATALOG_POLL_INTERVAL` | `24h` |
 | `--catalog-stale-grace` | `OVERTURE_CATALOG_STALE_GRACE` | `24h` |
-| `--catalog-timeout` | `OVERTURE_CATALOG_TIMEOUT` | `10s` |
+| `--catalog-timeout` | `OVERTURE_CATALOG_TIMEOUT` | `30s` |
 | `--fields` | `OVERTURE_FIELDS` | `id,geometry,names,basic_category` |
 | `--max-tile-bytes` | `OVERTURE_MAX_TILE_BYTES` | `8388608` (8 MiB) |
 | `--max-tile-rows` | `OVERTURE_MAX_TILE_ROWS` | `100000` |

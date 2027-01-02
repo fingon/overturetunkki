@@ -21,7 +21,7 @@ const (
 	DefaultCatalogURL                 = "https://stac.overturemaps.org/catalog.json"
 	DefaultCatalogPollInterval        = 24 * time.Hour
 	DefaultCatalogStaleGrace          = DefaultCatalogPollInterval
-	DefaultCatalogTimeout             = 10 * time.Second
+	DefaultCatalogTimeout             = 30 * time.Second
 	DefaultMinTileResolution          = 2
 	DefaultMaxTileBytes         int64 = 8 * 1024 * 1024
 	DefaultMaxTileRows          int64 = 100_000
@@ -49,7 +49,7 @@ type Config struct {
 	AssetHost            string        `default:"overturemaps-us-west-2.s3.us-west-2.amazonaws.com" env:"OVERTURE_ASSET_HOST" help:"Trusted places asset host." name:"asset-host"`
 	CatalogPollInterval  time.Duration `default:"24h" env:"OVERTURE_CATALOG_POLL_INTERVAL" help:"Shared catalog freshness and background refresh interval." name:"catalog-poll-interval"`
 	CatalogStaleGrace    time.Duration `default:"24h" env:"OVERTURE_CATALOG_STALE_GRACE" help:"Additional time to serve validated catalog during transient upstream failures." name:"catalog-stale-grace"`
-	CatalogTimeout       time.Duration `default:"10s" env:"OVERTURE_CATALOG_TIMEOUT" help:"Complete catalog freshness-check deadline." name:"catalog-timeout"`
+	CatalogTimeout       time.Duration `default:"30s" env:"OVERTURE_CATALOG_TIMEOUT" help:"Complete catalog freshness-check deadline." name:"catalog-timeout"`
 	Fields               []string      `default:"id,geometry,names,basic_category" env:"OVERTURE_FIELDS" help:"Comma-separated top-level output fields." name:"fields" sep:","`
 	MinTileResolution    int           `default:"2" env:"OVERTURE_MIN_TILE_RESOLUTION" help:"Minimum H3 tile resolution (0-15), also deriving the minimum XYZ zoom by closest equatorial area; 0 allows all; coarser requests are rejected without building." name:"min-tile-resolution"`
 	MaxTileBytes         int64         `default:"8388608" env:"OVERTURE_MAX_TILE_BYTES" help:"Maximum complete zstd Parquet tile size in bytes." name:"max-tile-bytes"`

@@ -78,13 +78,15 @@ func open(ctx context.Context, cfg config.Config, prepare func(context.Context, 
 		return nil, fmt.Errorf("validate configuration: %w", err)
 	}
 	cfg.Fields = append([]string(nil), cfg.Fields...)
+	footers := &footerReader{}
 	manager, err := catalog.New(catalog.Options{
-		CatalogURL:  cfg.CatalogURL,
-		Client:      cfg.CatalogClient,
-		CatalogHost: cfg.CatalogHost,
-		AssetHost:   cfg.AssetHost,
-		Fields:      cfg.Fields,
-		Timeout:     cfg.CatalogTimeout,
+		CatalogURL:   cfg.CatalogURL,
+		Client:       cfg.CatalogClient,
+		CatalogHost:  cfg.CatalogHost,
+		AssetHost:    cfg.AssetHost,
+		Fields:       cfg.Fields,
+		Timeout:      cfg.CatalogTimeout,
+		FooterReader: footers,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create catalog manager: %w", err)
@@ -135,6 +137,7 @@ func open(ctx context.Context, cfg config.Config, prepare func(context.Context, 
 		}
 		return nil, fmt.Errorf("create tile provider: %w", err)
 	}
+	footers.databases = &provider.databases
 
 	serviceContext, cancel := context.WithCancel(ctx)
 	service := &Service{observer: observer, provider: provider, config: cfg, context: serviceContext, cancel: cancel, observerDone: make(chan struct{}), leases: make(map[*Lease]struct{})}
